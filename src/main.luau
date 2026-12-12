@@ -28,13 +28,6 @@ do
 local oldGui = PG:FindFirstChild("ZenithClient"); if oldGui then oldGui:Destroy() end
 end
 do
-local oldGui2 = PG:FindFirstChild("AerovoltClient"); if oldGui2 then oldGui2:Destroy() end
-end
-do
-local oldBlur2 = Lighting:FindFirstChild("AerovoltBlur"); if oldBlur2 then oldBlur2:Destroy() end
-end
-pcall(function() RunService:UnbindFromRenderStep("AerovoltRender") end)
-do
 local oldBlur = Lighting:FindFirstChild("ZenithBlur"); if oldBlur then oldBlur:Destroy() end
 end
 pcall(function() RunService:UnbindFromRenderStep("ZenithRender") end)
@@ -170,6 +163,30 @@ local CatDesc = {
 local Modules, ByCat = {}, {}
 for _, c in ipairs(Categories) do ByCat[c] = {} end
 local ui = {}
+
+-- everything Zenith saves lives in workspace/Zenith (created on run)
+ui.Dir = "Zenith"
+function ui.EnsureDir()
+	pcall(function()
+		if type(isfolder) == "function" and type(makefolder) == "function" then
+			if not isfolder(ui.Dir) then makefolder(ui.Dir) end
+			if not isfolder(ui.Dir .. "/Scripts") then makefolder(ui.Dir .. "/Scripts") end
+		end
+	end)
+end
+ui.EnsureDir()
+-- reads the first of these files that exists (current name first, then the names the old versions used inside the folder)
+function ui.FindFile(names)
+	if type(isfile) ~= "function" then return nil end
+	for _, n in ipairs(names) do
+		local ok, e = pcall(isfile, n)
+		if ok and e then return n end
+	end
+end
+function ui.WriteFile(path, data)
+	ui.EnsureDir()
+	return pcall(writefile, path, data)
+end
 
 -- the per-frame version of Repaint for animated themes. Anything inside the menu is only repainted while the menu is
 -- open (it repaints everything as soon as the menu opens again), so a closed menu costs almost nothing.
@@ -2855,11 +2872,11 @@ Module{ Name = "Spectate", Category = "Utility", Desc = "Watch the game through 
 	end }
 
 -- Waypoints: 10 slots per game, kept in their own file (not part of any config). Each game has its own set.
-ui.WP = { file = "ZenithWaypoints.json" }
+ui.WP = { file = ui.Dir .. "/Waypoints.json", names = { ui.Dir .. "/Waypoints.json", ui.Dir .. "/ZenithWaypoints.json" } }
 function ui.WP.Key() return tostring(game.GameId ~= 0 and game.GameId or game.PlaceId) end
 function ui.WP.Read()
 	if not ui.CanFS then return {} end
-	local ok, d = pcall(function() return game:GetService("HttpService"):JSONDecode(readfile(ui.WP.file)) end)
+	local ok, d = pcall(function() return game:GetService("HttpService"):JSONDecode(readfile(ui.FindFile(ui.WP.names) or ui.WP.file)) end)
 	return (ok and type(d) == "table") and d or {}
 end
 function ui.WP.Slots()
@@ -2871,7 +2888,7 @@ function ui.WP.Write()
 	if not ui.CanFS then ui.Notify("Waypoints need an executor with file functions to be saved", false) return end
 	local all = ui.WP.Read()
 	all[ui.WP.Key()] = ui.WP.cache
-	pcall(function() writefile(ui.WP.file, game:GetService("HttpService"):JSONEncode(all)) end)
+	ui.WriteFile(ui.WP.file, game:GetService("HttpService"):JSONEncode(all))
 end
 function ui.WP.Label(i)
 	local w = ui.WP.Slots()[tostring(i)]
@@ -3787,69 +3804,113 @@ do
 	Ed.TextService = game:GetService("TextService")
 end
 
-Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor window with tabs, a saved-scripts list, snippets, line numbers, Studio colors, auto-closing brackets and quotes, auto end and autocomplete that reads your game. Use the little tab on the left of your screen to open and close it. Ctrl+Enter runs the script.",
+Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executor window: tabbed editor with Studio colors, autocomplete that reads your game, a console, a ScriptBlox browser and a settings page. Use the little tab on the left of your screen to open and close it. Ctrl+Enter runs the script.",
 	Settings = {
 		Slider("Text Size", 10, 24, 1, 14, "Size of the code."),
+		Mode("Font", { "Code", "RobotoMono", "Inconsolata" }, "Code", "Font used in the editor."),
+		Toggle("Line Numbers", true, "Shows the line number column."),
+		Toggle("Line Highlight", true, "Highlights the line your cursor is on."),
 		Toggle("Syntax Colors", true, "Colors keywords, strings, numbers and comments like Roblox Studio."),
 		Toggle("Auto Pairs", true, "Closes brackets and quotes for you, and adds end after function, if, for and while lines."),
 		Toggle("Autocomplete", true, "Suggests names while you type. Tab or Enter picks the highlighted one, Up and Down or the mouse choose another."),
+		Slider("Suggestions", 4, 12, 1, 8, "How many suggestions are shown at once."),
+		Mode("Accent", { "Theme", "Blue", "Purple", "Green", "Red", "Orange", "Pink", "White" }, "Theme", "Color of the header and highlights. Theme follows your Zenith theme."),
+		Toggle("Capture Output", true, "Shows everything the game and your scripts print in the console page."),
+		Slider("Console Lines", 50, 500, 50, 200, "How many console lines are kept."),
 	},
 	OnChanged = function(m, name) if m._restyle then m._restyle(name) end end,
 	OnEnable = function(m)
 		local Ed, V = ui.Ed, m.Values
 		local Closers = Ed.Closers
-		local FONTC = Enum.Font.Code
+		local TweenService, HttpService, LogService = game:GetService("TweenService"), game:GetService("HttpService"), game:GetService("LogService")
 		local function rgb(r, g, b) return Color3.fromRGB(r, g, b) end
 		local K = {
-			bg = rgb(38, 38, 38), side = rgb(31, 31, 31), main = rgb(44, 44, 44), edit = rgb(36, 36, 36), gut = rgb(46, 46, 46), cur = rgb(56, 56, 58),
-			btn = rgb(58, 58, 58), btnHi = rgb(76, 76, 78), line = rgb(24, 24, 24), tab = rgb(78, 78, 78), dim = rgb(150, 150, 156), text = rgb(204, 204, 204),
-			num = rgb(135, 135, 140), panel = rgb(42, 42, 42), pick = rgb(70, 70, 74), sel = rgb(40, 96, 190),
+			bg = rgb(34, 34, 36), side = rgb(28, 28, 30), main = rgb(42, 42, 45), edit = rgb(33, 33, 35), gut = rgb(40, 40, 43), cur = rgb(52, 52, 57),
+			btn = rgb(58, 58, 62), btnHi = rgb(78, 78, 84), line = rgb(22, 22, 24), tab = rgb(74, 74, 80), dim = rgb(150, 150, 158), text = rgb(204, 204, 204),
+			num = rgb(120, 120, 128), panel = rgb(40, 40, 43), pick = rgb(66, 66, 72), good = rgb(110, 210, 130), warn = rgb(255, 190, 80), bad = rgb(255, 105, 105),
 		}
-		local W, H = 790, 420
+		local ACC = { Blue = rgb(52, 132, 255), Purple = rgb(138, 92, 246), Green = rgb(60, 200, 120), Red = rgb(235, 70, 80), Orange = rgb(255, 150, 50), Pink = rgb(240, 100, 180), White = rgb(235, 235, 240) }
+		local function accentColor()
+			local a = V.Accent
+			if a ~= "Theme" and ACC[a] then return ACC[a] end
+			return Accent()
+		end
+		local function lighten(c) return c:Lerp(WHITE, 0.18) end
+		local codeFont = Enum.Font[V.Font] or Enum.Font.Code
+		local accents = {}
+		local function acc(inst, prop) accents[#accents + 1] = { inst, prop }; inst[prop] = accentColor(); return inst end
+		local function paintAccents()
+			local c = accentColor()
+			for _, a in ipairs(accents) do if a[1].Parent then a[1][a[2]] = c end end
+		end
+
+		local W, H = 820, 470
 		local vp = Camera.ViewportSize
 		if vp.X < 400 then vp = Vector2.new(1280, 720) end
 		W, H = math.min(W, vp.X - 40), math.min(H, vp.Y - 40)
-		local STRIP, SBW, PANW, GW = 8, 52, 168, 46
-		local LEFT = SBW + 12
-		local PANX = W - PANW - 10
-		local EW = PANX - LEFT - 8
-		local TABY = STRIP + 46
-		local EDY = TABY + 26
-		local BOTY = H - 46
-		local EDH = BOTY - EDY - 8
+		local HEAD, SBW, PANW = 28, 56, 176
+		local CX = SBW + 14
+		local CW = W - CX - 12
+		local CONT_Y = HEAD + 54
+		local CH = H - CONT_Y - 12
+		local TOP = 26
+		local EW = CW - PANW - 8
+		local EDH = CH - TOP - 46
+
+		local function hov(b, base, hi)
+			b.MouseEnter:Connect(function() TweenService:Create(b, TweenInfo.new(0.12), { BackgroundColor3 = hi }):Play() end)
+			b.MouseLeave:Connect(function() TweenService:Create(b, TweenInfo.new(0.12), { BackgroundColor3 = base }):Play() end)
+		end
+		local function button(parent, text, x, y, w, h, cb, primary)
+			local b = New("TextButton", { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = text, Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, parent)
+			New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+			New("UIStroke", { Color = K.line, Thickness = 1 }, b)
+			if primary then
+				b.BackgroundColor3 = accentColor()
+				AddPainter(b, function() b.BackgroundColor3 = accentColor() end)
+			else
+				hov(b, K.btn, K.btnHi)
+			end
+			b.MouseButton1Click:Connect(cb)
+			return b
+		end
 
 		local win = New("Frame", { Name = "ZenithExecutor", Position = m._pos or UDim2.fromOffset(math.floor((vp.X - W) / 2), math.floor((vp.Y - H) / 2)), Size = UDim2.fromOffset(W, H), BackgroundColor3 = K.main, BorderSizePixel = 0, ClipsDescendants = true, ZIndex = 10 }, ui.Gui)
-		New("UICorner", { CornerRadius = UDim.new(0, 5) }, win)
+		New("UICorner", { CornerRadius = UDim.new(0, 6) }, win)
+		New("UIStroke", { Color = K.line, Thickness = 1 }, win)
 		m._win = win
 
-		-- the colored strip along the top; drag the strip or the title to move the window
-		local strip = New("Frame", { Size = UDim2.new(1, 0, 0, STRIP), BorderSizePixel = 0 }, win)
-		Reg(strip, "BackgroundColor3")
-		local dragZone = New("Frame", { Size = UDim2.new(1, -80, 0, STRIP + 44), BackgroundTransparency = 1 }, win)
+		-- header: the colored bar along the top with the window name. Drag it (or the title) to move the window
+		local head = New("Frame", { Size = UDim2.new(1, 0, 0, HEAD), BorderSizePixel = 0, ZIndex = 2 }, win)
+		acc(head, "BackgroundColor3")
+		AddPainter(head, paintAccents)
+		New("UIGradient", { Color = ColorSequence.new(WHITE, rgb(205, 205, 205)), Rotation = 90 }, head)
+		New("TextLabel", { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(0, 220, 1, 0), BackgroundTransparency = 1, Text = "Zenith Executor", Font = FONT_B, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3 }, head)
+		New("TextLabel", { Position = UDim2.fromOffset(122, 0), Size = UDim2.new(0, 80, 1, 0), BackgroundTransparency = 1, Text = VERSION, Font = FONT, TextSize = 11, TextColor3 = rgb(235, 235, 245), TextTransparency = 0.25, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3 }, head)
+		local dragZone = New("Frame", { Size = UDim2.new(1, -80, 0, HEAD + 50), BackgroundTransparency = 1, ZIndex = 4 }, win)
 		dragZone.InputBegan:Connect(function(i)
 			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
 				ui.BeginDrag(win, i, function() m._pos = win.Position end)
 			end
 		end)
 		local function ctl(text, xo)
-			return New("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, xo, 0, STRIP + 6), Size = UDim2.fromOffset(28, 24), BackgroundTransparency = 1, Text = text, Font = FONT_B, TextSize = 15, TextColor3 = K.dim, ZIndex = 3 }, win)
+			return New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, xo, 0, HEAD / 2), Size = UDim2.fromOffset(26, 22), BackgroundTransparency = 1, Text = text, Font = FONT_B, TextSize = 14, TextColor3 = WHITE, ZIndex = 5 }, win)
 		end
-		local closeB, minB = ctl("X", -8), ctl("-", -38)
+		local closeB, minB = ctl("X", -6), ctl("-", -34)
 
 		-- sidebar
-		local side = New("Frame", { Position = UDim2.fromOffset(0, STRIP), Size = UDim2.new(0, SBW, 1, -STRIP), BackgroundColor3 = K.side, BorderSizePixel = 0 }, win)
-		local title = New("TextLabel", { Position = UDim2.fromOffset(LEFT, STRIP + 4), Size = UDim2.fromOffset(220, 40), BackgroundTransparency = 1, Text = "Execution", Font = Enum.Font.SourceSansLight, TextSize = 32, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left }, win)
-		local statL = New("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -84, 0, STRIP + 14), Size = UDim2.new(1, -(LEFT + 230) - 84, 0, 22), BackgroundTransparency = 1, Text = "Ready", Font = FONT, TextSize = 12, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Right, TextTruncate = Enum.TextTruncate.AtEnd }, win)
+		local side = New("Frame", { Position = UDim2.fromOffset(0, HEAD), Size = UDim2.new(0, SBW, 1, -HEAD), BackgroundColor3 = K.side, BorderSizePixel = 0 }, win)
+		local title = New("TextLabel", { Position = UDim2.fromOffset(CX, HEAD + 6), Size = UDim2.fromOffset(260, 44), BackgroundTransparency = 1, Text = "Execution", Font = Enum.Font.SourceSansLight, TextSize = 34, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left }, win)
+		local statL = New("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, HEAD + 18), Size = UDim2.new(1, -(CX + 270) - 14, 0, 22), BackgroundTransparency = 1, Text = "Ready", Font = FONT, TextSize = 12, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Right, TextTruncate = Enum.TextTruncate.AtEnd }, win)
 		local function Status(text, good)
 			statL.Text = text
-			statL.TextColor3 = good == false and rgb(255, 130, 130) or K.dim
+			statL.TextColor3 = good == false and K.bad or K.dim
 		end
 
 		-- side tab (opens and closes the window)
 		local tab = New("TextButton", { Name = "ZenithExecutorTab", AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(18, 70), BackgroundColor3 = K.side, BorderSizePixel = 0, Text = "<", Font = FONT_B, TextSize = 14, TextColor3 = WHITE, ZIndex = 11, AutoButtonColor = true }, ui.Gui)
 		New("UICorner", { CornerRadius = UDim.new(0, 6) }, tab)
-		local tabLine = New("Frame", { Size = UDim2.new(0, 2, 1, 0), BorderSizePixel = 0 }, tab)
-		Reg(tabLine, "BackgroundColor3")
+		acc(New("Frame", { Size = UDim2.new(0, 2, 1, 0), BorderSizePixel = 0 }, tab), "BackgroundColor3")
 		m._tab = tab
 		local function setOpen(open)
 			win.Visible = open
@@ -3859,38 +3920,139 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 		closeB.MouseButton1Click:Connect(function() setOpen(false) end)
 		minB.MouseButton1Click:Connect(function() setOpen(false) end)
 
-		-- ---- editor ----------------------------------------------------------------------------------------------
-		local tabHolder = New("Frame", { Position = UDim2.fromOffset(LEFT, TABY), Size = UDim2.fromOffset(EW, 22), BackgroundTransparency = 1 }, win)
-		New("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, tabHolder)
-		local edit = New("Frame", { Position = UDim2.fromOffset(LEFT, EDY), Size = UDim2.fromOffset(EW, EDH), BackgroundColor3 = K.edit, BorderSizePixel = 0, ClipsDescendants = true }, win)
-		local gutter = New("Frame", { Size = UDim2.new(0, GW, 1, 0), BackgroundColor3 = K.gut, BorderSizePixel = 0, ClipsDescendants = true }, edit)
-		local gutLbl = New("TextLabel", { Position = UDim2.fromOffset(0, 2), Size = UDim2.new(1, -10, 0, 20), BackgroundTransparency = 1, Font = FONTC, TextSize = 14, TextColor3 = K.num, TextXAlignment = Enum.TextXAlignment.Right, TextYAlignment = Enum.TextYAlignment.Top, Text = "1" }, gutter)
-		local scroll = New("ScrollingFrame", { Position = UDim2.fromOffset(GW, 0), Size = UDim2.new(1, -GW, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 8, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), ScrollingDirection = Enum.ScrollingDirection.XY, ElasticBehavior = Enum.ElasticBehavior.Never }, edit)
+		-- one container per page, all the same size
+		local pages = {}
+		for _, k in ipairs({ "exec", "console", "hub", "set" }) do
+			pages[k] = New("Frame", { Name = k, Position = UDim2.fromOffset(CX, CONT_Y), Size = UDim2.fromOffset(CW, CH), BackgroundTransparency = 1, Visible = false }, win)
+		end
+		local setPage
+
+		-- ================================================================================================
+		-- console
+		-- ================================================================================================
+		local pgC = pages.console
+		m._log = m._log or {}
+		local filters = { out = true, warn = true, err = true }
+		local logScroll = New("ScrollingFrame", { Size = UDim2.fromOffset(CW, CH - 84), BackgroundColor3 = K.edit, BorderSizePixel = 0, ScrollBarThickness = 6, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, pgC)
+		New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, logScroll)
+		New("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6), PaddingRight = UDim.new(0, 8) }, logScroll)
+		local KIND = { out = K.text, info = rgb(120, 170, 255), warn = K.warn, err = K.bad }
+		local logId = 0
+		local function addLineGui(e)
+			e.gui = New("TextLabel", { Size = UDim2.new(1, -4, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = e.text, Font = Enum.Font.Code, TextSize = 12, TextColor3 = KIND[e.kind] or K.text, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = e.id, Visible = filters[e.kind == "info" and "out" or e.kind] ~= false }, logScroll)
+		end
+		local function log(text, kind)
+			logId += 1
+			local e = { id = logId, text = os.date("%H:%M:%S") .. "  " .. tostring(text):sub(1, 1500), kind = kind or "out" }
+			m._log[#m._log + 1] = e
+			local cap = V["Console Lines"] or 200
+			while #m._log > cap do
+				local old = table.remove(m._log, 1)
+				if old.gui then old.gui:Destroy() end
+			end
+			addLineGui(e)
+			task.defer(function() if logScroll.Parent then logScroll.CanvasPosition = Vector2.new(0, 1e6) end end)
+		end
+		local function kindOf(t)
+			if t == Enum.MessageType.MessageWarning then return "warn" end
+			if t == Enum.MessageType.MessageError then return "err" end
+			if t == Enum.MessageType.MessageInfo then return "info" end
+			return "out"
+		end
+		if #m._log == 0 then
+			pcall(function()
+				local hist = LogService:GetLogHistory()
+				for i = math.max(1, #hist - 40), #hist do log(hist[i].message, kindOf(hist[i].messageType)) end
+			end)
+		else
+			for _, e in ipairs(m._log) do addLineGui(e) end
+		end
+		Hook(m, LogService.MessageOut, function(msg, typ)
+			if V["Capture Output"] then log(msg, kindOf(typ)) end
+		end)
+
+		local function cmdBox()
+			local b = New("TextBox", { Position = UDim2.fromOffset(0, CH - 76), Size = UDim2.fromOffset(CW, 30), BackgroundColor3 = K.edit, BorderSizePixel = 0, ClearTextOnFocus = false, Font = Enum.Font.Code, TextSize = 13, TextColor3 = WHITE, PlaceholderText = "Run a line of Lua here and press Enter", PlaceholderColor3 = K.dim, Text = "", TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true }, pgC)
+			New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+			New("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, b)
+			return b
+		end
+		local cmd = cmdBox()
+		local runSource
+		cmd.FocusLost:Connect(function(enter)
+			if not enter or cmd.Text:match("^%s*$") then return end
+			local src = cmd.Text
+			cmd.Text = ""
+			log("> " .. src, "info")
+			runSource(src, "command")
+			cmd:CaptureFocus()
+		end)
+		button(pgC, "Clear", 0, CH - 38, 90, 32, function()
+			for _, e in ipairs(m._log) do if e.gui then e.gui:Destroy() end end
+			table.clear(m._log)
+		end)
+		button(pgC, "Copy", 98, CH - 38, 90, 32, function()
+			if type(setclipboard) ~= "function" then return Status("This executor has no setclipboard", false) end
+			local out = {}
+			for _, e in ipairs(m._log) do out[#out + 1] = e.text end
+			setclipboard(table.concat(out, "\n"))
+			Status("Copied the console")
+		end)
+		local function filterBtn(label, key, x)
+			local b
+			local function paint() b.BackgroundColor3 = filters[key] and K.tab or K.btn end
+			b = button(pgC, label, x, CH - 38, 90, 32, function()
+				filters[key] = not filters[key]
+				paint()
+				for _, e in ipairs(m._log) do
+					if e.gui then e.gui.Visible = filters[e.kind == "info" and "out" or e.kind] ~= false end
+				end
+			end)
+			paint()
+		end
+		filterBtn("Output", "out", CW - 3 * 98 + 8)
+		filterBtn("Warnings", "warn", CW - 2 * 98 + 8)
+		filterBtn("Errors", "err", CW - 98 + 8)
+
+		-- ================================================================================================
+		-- editor (execution page)
+		-- ================================================================================================
+		local pgE = pages.exec
+		local function gw() return V["Line Numbers"] and 46 or 0 end
+		local tabHolder = New("Frame", { Size = UDim2.fromOffset(EW, 22), BackgroundTransparency = 1 }, pgE)
+		New("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, tabHolder)
+		local edit = New("Frame", { Position = UDim2.fromOffset(0, TOP), Size = UDim2.fromOffset(EW, EDH), BackgroundColor3 = K.edit, BorderSizePixel = 0, ClipsDescendants = true }, pgE)
+		New("UICorner", { CornerRadius = UDim.new(0, 4) }, edit)
+		local gutter = New("Frame", { Size = UDim2.new(0, 46, 1, 0), BackgroundColor3 = K.gut, BorderSizePixel = 0, ClipsDescendants = true }, edit)
+		local gutLbl = New("TextLabel", { Position = UDim2.fromOffset(0, 2), Size = UDim2.new(1, -10, 0, 20), BackgroundTransparency = 1, Font = codeFont, TextSize = 14, TextColor3 = K.num, TextXAlignment = Enum.TextXAlignment.Right, TextYAlignment = Enum.TextYAlignment.Top, Text = "1" }, gutter)
+		local scroll = New("ScrollingFrame", { Position = UDim2.fromOffset(46, 0), Size = UDim2.new(1, -46, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 8, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), ScrollingDirection = Enum.ScrollingDirection.XY, ElasticBehavior = Enum.ElasticBehavior.Never }, edit)
 		local curLine = New("Frame", { Position = UDim2.fromOffset(0, 2), Size = UDim2.fromOffset(100, 16), BackgroundColor3 = K.cur, BorderSizePixel = 0, ZIndex = 0 }, scroll)
-		local box = New("TextBox", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, MultiLine = true, ClearTextOnFocus = false, TextWrapped = false, Font = FONTC, TextSize = 14, TextColor3 = K.text, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 1 }, scroll)
+		local box = New("TextBox", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, MultiLine = true, ClearTextOnFocus = false, TextWrapped = false, Font = codeFont, TextSize = 14, TextColor3 = K.text, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 1 }, scroll)
 		-- the colored copy of the text is drawn on top of the real box
-		local hl = New("TextLabel", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, RichText = true, TextWrapped = false, Font = FONTC, TextSize = 14, TextColor3 = K.text, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 2, Active = false }, scroll)
+		local hl = New("TextLabel", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, RichText = true, TextWrapped = false, Font = codeFont, TextSize = 14, TextColor3 = K.text, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 2, Active = false }, scroll)
 
 		-- size of one character, so the cursor and the suggestion list can be placed
 		local charW, lineH = 8, 16
 		local function measure()
 			local ts = V["Text Size"]
-			local one = Ed.TextService:GetTextSize("AAAAAAAAAA", ts, FONTC, Vector2.new(100000, 100000))
-			local two = Ed.TextService:GetTextSize("A\nA", ts, FONTC, Vector2.new(100000, 100000))
+			local one = Ed.TextService:GetTextSize("AAAAAAAAAA", ts, codeFont, Vector2.new(100000, 100000))
+			local two = Ed.TextService:GetTextSize("A\nA", ts, codeFont, Vector2.new(100000, 100000))
 			charW, lineH = one.X / 10, two.Y / 2
 			if charW < 3 or lineH < 4 then charW, lineH = ts * 0.55, ts + 2 end
 		end
 
 		local busy, prevText, lastCursor = false, "", 1
-		local ROWS, ROWH = 8, 20
+		local ROWH = 22
+		local function rowsMax() return math.clamp(math.floor(V.Suggestions or 8), 3, 14) end
 		local KCOL = { ["local"] = rgb(204, 204, 204), func = rgb(253, 251, 172), child = rgb(150, 220, 150), prop = rgb(97, 161, 241), event = rgb(255, 198, 0), method = rgb(190, 140, 240), enum = rgb(255, 198, 0), global = rgb(132, 214, 247), class = rgb(132, 214, 247), keyword = rgb(248, 109, 124) }
 		local KLET = { ["local"] = "v", func = "f", child = "o", prop = "p", event = "e", method = "m", enum = "n", global = "g", class = "c", keyword = "k" }
 		local popup = New("Frame", { Visible = false, Size = UDim2.fromOffset(220, 20), BackgroundColor3 = K.main, BorderSizePixel = 0, ZIndex = 5 }, edit)
+		New("UICorner", { CornerRadius = UDim.new(0, 4) }, popup)
 		New("UIStroke", { Color = K.line, Thickness = 1 }, popup)
 		New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, popup)
 		local sugg, sel, top, suggKey, quietAt, lastRes, navAt = {}, 1, 1, "", 0, nil, 0
 		local rows = {}
-		local SELC, NORMC = K.sel, K.main
+		local NORMC = K.main
 
 		local queueRefresh
 		local function setText(text, cursor)
@@ -3917,6 +4079,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			local l = cursorLC()
 			if l then curLine.Position = UDim2.fromOffset(0, 2 + l * lineH) end
 			curLine.Size = UDim2.fromOffset(box.Size.X.Offset, lineH)
+			curLine.Visible = V["Line Highlight"] ~= false
 		end
 
 		local function fit()
@@ -3963,23 +4126,24 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 		end
 
 		local function paintRows()
+			local sc = accentColor():Lerp(K.main, 0.45)
 			for r, row in ipairs(rows) do
-				row.b.BackgroundColor3 = (top + r - 1 == sel) and SELC or NORMC
+				row.b.BackgroundColor3 = (top + r - 1 == sel) and sc or NORMC
 			end
 		end
 		local function drawPopup()
 			for _, row in ipairs(rows) do row.b:Destroy() end
 			rows = {}
-			local n = math.min(ROWS, #sugg - top + 1)
+			local n = math.min(rowsMax(), #sugg - top + 1)
 			local longest = 12
 			for k = top, top + n - 1 do longest = math.max(longest, #sugg[k].s) end
-			local width = math.clamp(longest * charW + 54, 200, 380)
+			local width = math.clamp(longest * charW + 56, 210, 400)
 			for r = 1, n do
 				local idx = top + r - 1
 				local it = sugg[idx]
 				local b = New("TextButton", { Size = UDim2.new(1, 0, 0, ROWH), BackgroundColor3 = NORMC, BorderSizePixel = 0, AutoButtonColor = false, Text = "", LayoutOrder = r, ZIndex = 6 }, popup)
-				New("TextLabel", { Position = UDim2.fromOffset(6, 0), Size = UDim2.fromOffset(16, ROWH), BackgroundTransparency = 1, Text = KLET[it.kind] or "?", Font = FONT_B, TextSize = 12, TextColor3 = KCOL[it.kind] or WHITE, ZIndex = 7 }, b)
-				New("TextLabel", { Position = UDim2.fromOffset(26, 0), Size = UDim2.new(1, -30, 1, 0), BackgroundTransparency = 1, Text = it.s, Font = FONTC, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 7 }, b)
+				New("TextLabel", { Position = UDim2.fromOffset(8, 0), Size = UDim2.fromOffset(16, ROWH), BackgroundTransparency = 1, Text = KLET[it.kind] or "?", Font = FONT_B, TextSize = 12, TextColor3 = KCOL[it.kind] or WHITE, ZIndex = 7 }, b)
+				New("TextLabel", { Position = UDim2.fromOffset(28, 0), Size = UDim2.new(1, -32, 1, 0), BackgroundTransparency = 1, Text = it.s, Font = Enum.Font.Code, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 7 }, b)
 				b.MouseMoved:Connect(function() sel = idx; paintRows() end)
 				b.MouseButton1Down:Connect(function()
 					accept(it)
@@ -4016,7 +4180,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			end
 			drawPopup()
 			local cp = scroll.CanvasPosition
-			local x = GW + 4 + (c - #res.word) * charW - cp.X
+			local x = gw() + 4 + (c - #res.word) * charW - cp.X
 			local y = 2 + (l + 1) * lh - cp.Y + 2
 			local h, w = popup.Size.Y.Offset, popup.Size.X.Offset
 			if y + h > EDH then y = 2 + l * lh - cp.Y - h - 2 end
@@ -4215,106 +4379,74 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			for _, c in ipairs(tabHolder:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
 			for i, t in ipairs(tabs) do
 				local active = i == cur
-				local nameW = math.clamp(#t.name * 7 + 20, 52, 130)
+				local nameW = math.clamp(#t.name * 7 + 20, 56, 140)
 				local b = New("TextButton", { Size = UDim2.fromOffset(nameW + (#tabs > 1 and 18 or 0), 22), BackgroundColor3 = active and K.tab or K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = "", LayoutOrder = i }, tabHolder)
-				New("TextLabel", { Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -(#tabs > 1 and 26 or 10), 1, 0), BackgroundTransparency = 1, Text = t.name, Font = FONT, TextSize = 12, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, b)
+				New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+				if active then acc(New("Frame", { Position = UDim2.new(0, 6, 1, -2), Size = UDim2.new(1, -12, 0, 2), BorderSizePixel = 0 }, b), "BackgroundColor3") end
+				New("TextLabel", { Position = UDim2.fromOffset(9, 0), Size = UDim2.new(1, -(#tabs > 1 and 28 or 12), 1, 0), BackgroundTransparency = 1, Text = t.name, Font = FONT, TextSize = 12, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, b)
 				b.MouseButton1Click:Connect(function() switchTab(i) end)
 				if #tabs > 1 then
-					local x = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -3, 0.5, 0), Size = UDim2.fromOffset(16, 16), BackgroundTransparency = 1, Text = "x", Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, b)
+					local x = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -3, 0.5, 0), Size = UDim2.fromOffset(16, 16), BackgroundTransparency = 1, Text = "x", Font = FONT_B, TextSize = 12, TextColor3 = K.dim }, b)
 					x.MouseButton1Click:Connect(function() closeTab(i) end)
 				end
 			end
 			if #tabs < 8 then
-				local p = New("TextButton", { Size = UDim2.fromOffset(22, 22), BackgroundColor3 = K.tab, BorderSizePixel = 0, AutoButtonColor = false, Text = "+", Font = FONT_B, TextSize = 14, TextColor3 = WHITE, LayoutOrder = #tabs + 1 }, tabHolder)
+				local p = New("TextButton", { Size = UDim2.fromOffset(24, 22), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = "+", Font = FONT_B, TextSize = 14, TextColor3 = WHITE, LayoutOrder = #tabs + 1 }, tabHolder)
+				New("UICorner", { CornerRadius = UDim.new(0, 4) }, p)
+				hov(p, K.btn, K.btnHi)
 				p.MouseButton1Click:Connect(function() addTab() end)
 			end
 		end
 
-		-- ---- running and saving ----------------------------------------------------------------------------------
-		local function runSource(src, label)
+		-- ---- running ---------------------------------------------------------------------------------------------
+		runSource = function(src, label)
 			if src:match("^%s*$") then return Status("Nothing to run", false) end
 			if type(loadstring) ~= "function" then
-				Status("This executor has no loadstring", false)
-				return ui.Notify("This executor has no loadstring, so scripts can't be run here", false)
+				log("This executor has no loadstring, so scripts can't be run here", "err")
+				return Status("This executor has no loadstring", false)
 			end
 			local fn, err = loadstring(src)
 			if not fn then
-				Status("Error: " .. tostring(err), false)
-				return ui.Notify("Script error: " .. tostring(err), false)
+				log("Compile error in " .. label .. ": " .. tostring(err), "err")
+				return Status("Error: " .. tostring(err), false)
 			end
 			Status("Running " .. label .. "...")
+			log("Running " .. label .. "...", "info")
 			task.spawn(function()
 				local t0 = os.clock()
 				local ok, e = pcall(fn)
 				if ok then Status(("Finished %s in %.1f ms"):format(label, (os.clock() - t0) * 1000))
 				else
+					log("Runtime error in " .. label .. ": " .. tostring(e), "err")
 					Status("Runtime error: " .. tostring(e), false)
-					warn("[Zenith Executor] " .. tostring(e))
 				end
 			end)
 		end
 		function m._run() runSource(box.Text, "script") end
 
-		-- ---- the right-hand list (saved scripts, files, snippets, settings) ---------------------------------------
-		local panel = New("ScrollingFrame", { Position = UDim2.fromOffset(PANX, EDY), Size = UDim2.fromOffset(PANW, EDH), BackgroundColor3 = K.panel, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, win)
+		-- ---- saved scripts list (right of the editor) -------------------------------------------------------------
+		local panel = New("ScrollingFrame", { Position = UDim2.fromOffset(EW + 8, TOP), Size = UDim2.fromOffset(PANW, EDH), BackgroundColor3 = K.panel, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, pgE)
+		New("UICorner", { CornerRadius = UDim.new(0, 4) }, panel)
 		New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, panel)
 		New("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, panel)
-		local page, selPath, selName = "exec", nil, nil
+		local selPath, selName
 		local fillPanel
-
-		local function item(text, order, cb, picked)
-			local b = New("TextButton", { Size = UDim2.new(1, -2, 0, 24), BackgroundColor3 = picked and K.pick or K.panel, BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. text, Font = FONT, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = order }, panel)
-			b.MouseEnter:Connect(function() if not picked then b.BackgroundColor3 = K.btn end end)
-			b.MouseLeave:Connect(function() if not picked then b.BackgroundColor3 = K.panel end end)
-			b.MouseButton1Click:Connect(cb)
-			return b
-		end
-		local function note(text, order)
-			New("TextLabel", { Size = UDim2.new(1, -2, 0, 56), BackgroundTransparency = 1, Text = text, Font = FONT, TextSize = 12, TextColor3 = K.dim, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = order }, panel)
-		end
-
-		local function collect(dirs)
+		local function collect()
 			local files, seen = {}, {}
 			if type(listfiles) ~= "function" then return files end
-			for _, dir in ipairs(dirs) do
-				pcall(function()
-					for _, f in ipairs(listfiles(dir)) do
-						local nm = tostring(f):match("([^/\\]+)$")
-						local e = (nm and nm:match("%.(%w+)$") or ""):lower()
-						if nm and (e == "txt" or e == "lua" or e == "luau") and not seen[nm] then
-							seen[nm] = true
-							files[#files + 1] = { name = nm, path = tostring(f) }
-						end
+			pcall(function()
+				for _, f in ipairs(listfiles(Ed.DIR)) do
+					local nm = tostring(f):match("([^/\\]+)$")
+					local e = (nm and nm:match("%.(%w+)$") or ""):lower()
+					if nm and (e == "txt" or e == "lua" or e == "luau") and not seen[nm] then
+						seen[nm] = true
+						files[#files + 1] = { name = nm, path = tostring(f) }
 					end
-				end)
-			end
+				end
+			end)
 			table.sort(files, function(a, b) return a.name:lower() < b.name:lower() end)
 			return files
 		end
-
-		local SNIPS = {
-			{ "loadstring(http)", 'loadstring(game:HttpGet("$"))()' },
-			{ "Connect function", 'game.Players.PlayerAdded:Connect(function(plr)\n    $\nend)' },
-			{ "task.spawn", 'task.spawn(function()\n    $\nend)' },
-			{ "while true", 'while true do\n    $\n    task.wait()\nend' },
-			{ "for in pairs", 'for i, v in pairs($) do\n    \nend' },
-			{ "for in ipairs", 'for i, v in ipairs($) do\n    \nend' },
-			{ "pcall", 'local ok, err = pcall(function()\n    $\nend)' },
-			{ "GetService", 'local svc = game:GetService("$")' },
-			{ "RenderStepped", 'game:GetService("RunService").RenderStepped:Connect(function(dt)\n    $\nend)' },
-			{ "InputBegan", 'game:GetService("UserInputService").InputBegan:Connect(function(input, gp)\n    if gp then return end\n    $\nend)' },
-			{ "Touched", '$.Touched:Connect(function(hit)\n    \nend)' },
-			{ "Teleport to", 'game.Players.LocalPlayer.Character:PivotTo(CFrame.new($))' },
-		}
-		local function insertSnippet(s)
-			local at = s:find("$", 1, true)
-			local text = s:gsub("%$", "", 1)
-			local cur = math.clamp(lastCursor, 1, #box.Text + 1)
-			local body = box.Text
-			setText(body:sub(1, cur - 1) .. text .. body:sub(cur), cur + (at and at - 1 or #text))
-			box:CaptureFocus()
-		end
-
 		local function openFile(p, label)
 			if type(readfile) ~= "function" then return Status("This executor can't read files", false) end
 			local ok, data = pcall(readfile, p)
@@ -4329,81 +4461,74 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			end
 			Status("Opened " .. p)
 		end
-
+		local menu
+		local function closeMenu() if menu then menu:Destroy() menu = nil end end
+		local function openMenu(f, x, y)
+			closeMenu()
+			local opts = {
+				{ "Load", function() openFile(f.path, f.name) end },
+				{ "Execute", function()
+					local ok, data = pcall(readfile, f.path)
+					if ok and type(data) == "string" then runSource(data, f.name) else Status("Could not read " .. f.name, false) end
+				end },
+				{ "Delete", function()
+					if type(delfile) ~= "function" then return Status("This executor has no delfile", false) end
+					local ok = pcall(delfile, f.path)
+					if ok then
+						if selPath == f.path then selPath, selName = nil, nil end
+						for _, t in ipairs(tabs) do if t.path == f.path then t.path = nil end end
+						Status("Deleted " .. f.name)
+						fillPanel()
+					else
+						Status("Could not delete " .. f.name, false)
+					end
+				end },
+			}
+			local wp = win.AbsolutePosition
+			menu = New("Frame", { Position = UDim2.fromOffset(x - wp.X, y - wp.Y), Size = UDim2.fromOffset(120, #opts * 26 + 6), BackgroundColor3 = K.main, BorderSizePixel = 0, ZIndex = 30 }, win)
+			New("UICorner", { CornerRadius = UDim.new(0, 4) }, menu)
+			New("UIStroke", { Color = K.tab, Thickness = 1 }, menu)
+			for i, o in ipairs(opts) do
+				local b = New("TextButton", { Position = UDim2.fromOffset(3, 3 + (i - 1) * 26), Size = UDim2.new(1, -6, 0, 24), BackgroundColor3 = K.main, BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. o[1], Font = FONT, TextSize = 13, TextColor3 = o[1] == "Delete" and K.bad or WHITE, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 31 }, menu)
+				New("UICorner", { CornerRadius = UDim.new(0, 3) }, b)
+				hov(b, K.main, K.btn)
+				b.MouseButton1Click:Connect(function() closeMenu(); o[2]() end)
+			end
+		end
+		Hook(m, UIS.InputBegan, function(i, gpe)
+			if menu and i.UserInputType == Enum.UserInputType.MouseButton1 then
+				task.defer(function()
+					-- let a click on a menu item go through first
+					RunService.RenderStepped:Wait()
+					closeMenu()
+				end)
+			end
+		end)
 		fillPanel = function()
+			closeMenu()
 			for _, c in ipairs(panel:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
-			if page == "exec" or page == "files" then
-				local files = collect(page == "exec" and { Ed.DIR } or { Ed.DIR, "." })
-				if #files == 0 then
-					note(page == "exec" and "No saved scripts yet. Save File writes them to Zenith/Scripts." or "No .txt, .lua or .luau files found in the workspace folder.", 1)
-				end
-				for i, f in ipairs(files) do
-					item(f.name, i, function()
-						if selPath == f.path then openFile(f.path, f.name) else selPath, selName = f.path, f.name; fillPanel() end
-					end, selPath == f.path)
-				end
-			elseif page == "snip" then
-				for i, s in ipairs(SNIPS) do item(s[1], i, function() insertSnippet(s[2]) end) end
-			else
-				local order = 0
-				local function toggle(name)
-					order += 1
-					item(name .. ": " .. (V[name] and "On" or "Off"), order, function() V[name] = not V[name]; if m._restyle then m._restyle(name) end; fillPanel() end)
-				end
-				toggle("Syntax Colors"); toggle("Auto Pairs"); toggle("Autocomplete")
-				order += 1
-				item("Text size: " .. V["Text Size"] .. "  (click to grow)", order, function()
-					V["Text Size"] = V["Text Size"] >= 24 and 10 or V["Text Size"] + 1
-					if m._restyle then m._restyle("Text Size") end
-					fillPanel()
+			New("TextLabel", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, Text = "SAVED SCRIPTS", Font = FONT_B, TextSize = 11, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 0 }, panel)
+			local files = collect()
+			if #files == 0 then
+				New("TextLabel", { Size = UDim2.new(1, -4, 0, 60), BackgroundTransparency = 1, Text = "Nothing saved yet. Save File puts scripts in Zenith/Scripts.", Font = FONT, TextSize = 12, TextColor3 = K.dim, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = 1 }, panel)
+			end
+			for i, f in ipairs(files) do
+				local picked = selPath == f.path
+				local b = New("TextButton", { Size = UDim2.new(1, -2, 0, 24), BackgroundColor3 = picked and K.pick or K.panel, BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. f.name, Font = FONT, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = i }, panel)
+				New("UICorner", { CornerRadius = UDim.new(0, 3) }, b)
+				if not picked then hov(b, K.panel, K.btn) end
+				b.MouseButton2Click:Connect(function()
+					selPath, selName = f.path, f.name
+					local mp = ui.MousePos()
+					openMenu(f, mp.X, mp.Y)
+				end)
+				b.MouseButton1Click:Connect(function()
+					if selPath == f.path then openFile(f.path, f.name) else selPath, selName = f.path, f.name; fillPanel() end
 				end)
 			end
 		end
 
-		-- sidebar buttons, drawn from shapes so no images are needed
-		local TITLES = { exec = "Execution", files = "Files", snip = "Snippets", set = "Settings" }
-		local sideBtns = {}
-		local function setPage(p)
-			page = p
-			title.Text = TITLES[p]
-			for k, b in pairs(sideBtns) do b.BackgroundColor3 = (k == p) and K.main or K.side end
-			fillPanel()
-		end
-		local function sideBtn(key, idx, draw)
-			local b = New("TextButton", { Position = UDim2.fromOffset(0, (idx - 1) * 58), Size = UDim2.new(1, 0, 0, 57), BackgroundColor3 = K.side, BorderSizePixel = 0, AutoButtonColor = false, Text = "" }, side)
-			New("Frame", { Position = UDim2.new(0, 0, 1, -1), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = K.line, BorderSizePixel = 0 }, b)
-			local c = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(28, 28), BackgroundTransparency = 1 }, b)
-			draw(c)
-			b.MouseButton1Click:Connect(function() setPage(key) end)
-			sideBtns[key] = b
-		end
-		local IC = rgb(215, 215, 220)
-		local function stroked(parent, size, pos, rot)
-			local f = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = pos, Size = size, BackgroundTransparency = 1, Rotation = rot or 0 }, parent)
-			New("UIStroke", { Color = IC, Thickness = 2 }, f)
-			return f
-		end
-		local function bar(parent, pos, size)
-			return New("Frame", { Position = pos, Size = size, BackgroundColor3 = IC, BorderSizePixel = 0 }, parent)
-		end
-		sideBtn("exec", 1, function(c)
-			stroked(c, UDim2.fromOffset(17, 17), UDim2.fromScale(0.45, 0.55), 45)
-			bar(c, UDim2.fromOffset(12, 13), UDim2.fromOffset(15, 2)).Rotation = -45
-		end)
-		sideBtn("files", 2, function(c)
-			stroked(c, UDim2.fromOffset(28, 20), UDim2.fromScale(0.5, 0.58))
-			bar(c, UDim2.fromOffset(0, 1), UDim2.fromOffset(12, 3))
-		end)
-		sideBtn("snip", 3, function(c)
-			New("TextLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "</>", Font = FONT_B, TextSize = 22, TextColor3 = IC }, c)
-		end)
-		sideBtn("set", 4, function(c)
-			for k = 0, 2 do
-				bar(c, UDim2.fromOffset(0, 4 + k * 9), UDim2.fromOffset(28, 2))
-				bar(c, UDim2.fromOffset(4 + ((k * 11) % 17), 1 + k * 9), UDim2.fromOffset(4, 8))
-			end
-		end)
-
+		-- ---- arrows in the suggestion list / Escape --------------------------------------------------------------
 		Hook(m, UIS.InputBegan, function(i)
 			if not box:IsFocused() then return end
 			if i.KeyCode == Enum.KeyCode.Escape then hidePopup() return end
@@ -4411,7 +4536,8 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 				local keep = box.CursorPosition
 				navAt = os.clock()
 				if i.KeyCode == Enum.KeyCode.Down then sel = sel % #sugg + 1 else sel = (sel - 2) % #sugg + 1 end
-				if sel < top then top = sel elseif sel > top + ROWS - 1 then top = sel - ROWS + 1 end
+				local rm = rowsMax()
+				if sel < top then top = sel elseif sel > top + rm - 1 then top = sel - rm + 1 end
 				drawPopup()
 				-- the arrow key also moved the caret; put it back
 				task.spawn(function()
@@ -4426,28 +4552,20 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 		end)
 
 		-- ---- bottom buttons --------------------------------------------------------------------------------------
-		local function bbtn(text, x, w, cb)
-			local b = New("TextButton", { Position = UDim2.fromOffset(x, BOTY), Size = UDim2.fromOffset(w, 34), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = text, Font = FONT, TextSize = 13, TextColor3 = WHITE }, win)
-			New("UIStroke", { Color = K.line, Thickness = 1 }, b)
-			b.MouseEnter:Connect(function() b.BackgroundColor3 = K.btnHi end)
-			b.MouseLeave:Connect(function() b.BackgroundColor3 = K.btn end)
-			b.MouseButton1Click:Connect(cb)
-			return b
-		end
-		local BW, GAP = 86, 8
-		local function bx(i) return LEFT + (i - 1) * (BW + GAP) end
-		bbtn("Execute", bx(1), BW, function() m._run() end)
-		bbtn("Clear", bx(2), BW, function() setText("", 1); Status("Cleared"); box:CaptureFocus() end)
-		bbtn("Open File", bx(3), BW, function()
+		local BW, GAP, BY = 92, 8, CH - 34
+		local function bx(i) return (i - 1) * (BW + GAP) end
+		button(pgE, "Execute", bx(1), BY, BW, 32, function() m._run() end, true)
+		button(pgE, "Clear", bx(2), BY, BW, 32, function() setText("", 1); Status("Cleared"); box:CaptureFocus() end)
+		button(pgE, "Open File", bx(3), BY, BW, 32, function()
 			if selPath then openFile(selPath, selName) else Status("Click a script in the list first", false) end
 		end)
-		bbtn("Execute File", bx(4), BW + 6, function()
+		button(pgE, "Execute File", bx(4), BY, BW, 32, function()
 			if not selPath then return Status("Click a script in the list first", false) end
 			if type(readfile) ~= "function" then return Status("This executor can't read files", false) end
 			local ok, data = pcall(readfile, selPath)
 			if ok and type(data) == "string" then runSource(data, selName) else Status("Could not read " .. selName, false) end
 		end)
-		bbtn("Save File", bx(5) + 6, BW, function()
+		button(pgE, "Save File", bx(5), BY, BW, 32, function()
 			if type(writefile) ~= "function" or type(isfolder) ~= "function" or type(makefolder) ~= "function" then
 				return Status("This executor can't write files", false)
 			end
@@ -4458,12 +4576,12 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			if ok then
 				t.path, t.text = path, box.Text
 				Status("Saved to " .. path)
-				if page == "exec" or page == "files" then fillPanel() end
+				fillPanel()
 			else
 				Status("Save failed: " .. tostring(err), false)
 			end
 		end)
-		bbtn("Copy Script", PANX, PANW, function()
+		button(pgE, "Copy Script", EW + 8, BY, PANW, 32, function()
 			if type(setclipboard) == "function" then
 				setclipboard(box.Text)
 				Status("Copied the script to your clipboard")
@@ -4472,19 +4590,299 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			end
 		end)
 
+		-- ================================================================================================
+		-- ScriptBlox hub
+		-- ================================================================================================
+		local pgH = pages.hub
+		local BASE = "https://scriptblox.com/api/script/"
+		local hubPage, hubTotal, hubQuery, hubBusy = 1, 1, "", false
+		local hubSearch = New("TextBox", { Size = UDim2.fromOffset(300, 30), BackgroundColor3 = K.edit, BorderSizePixel = 0, ClearTextOnFocus = false, Font = FONT, TextSize = 13, TextColor3 = WHITE, PlaceholderText = "Search ScriptBlox (a game or script name)", PlaceholderColor3 = K.dim, Text = "", TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true }, pgH)
+		New("UICorner", { CornerRadius = UDim.new(0, 4) }, hubSearch)
+		New("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, hubSearch)
+		local hubList = New("ScrollingFrame", { Position = UDim2.fromOffset(0, 40), Size = UDim2.fromOffset(CW, CH - 40 - 30), BackgroundColor3 = K.edit, BorderSizePixel = 0, ScrollBarThickness = 6, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, pgH)
+		New("UICorner", { CornerRadius = UDim.new(0, 4) }, hubList)
+		New("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, hubList)
+		New("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingTop = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6) }, hubList)
+		local hubStat = New("TextLabel", { Position = UDim2.fromOffset(0, CH - 24), Size = UDim2.fromOffset(CW, 22), BackgroundTransparency = 1, Text = "", Font = FONT, TextSize = 12, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Left }, pgH)
+		local function hubStatus(text, good)
+			hubStat.Text = text
+			hubStat.TextColor3 = good == false and K.bad or K.dim
+		end
+
+		local function getJson(url)
+			local tries = {}
+			local req = request or http_request or (syn and syn.request) or (fluxus and fluxus.request)
+			if type(req) == "function" then
+				tries[#tries + 1] = function()
+					local res = req({ Url = url, Method = "GET", Headers = { ["Accept"] = "application/json", ["User-Agent"] = "Mozilla/5.0" } })
+					return type(res) == "table" and (res.Body or res.body) or nil
+				end
+			end
+			tries[#tries + 1] = function() return game:HttpGet(url) end
+			local lastErr = "no way to make web requests"
+			for _, t in ipairs(tries) do
+				local ok, body = pcall(t)
+				if ok and type(body) == "string" then
+					local okJ, data = pcall(function() return HttpService:JSONDecode(body) end)
+					if okJ and type(data) == "table" then return data end
+					lastErr = "unreadable reply"
+				elseif not ok then
+					lastErr = tostring(body)
+				end
+			end
+			return nil, lastErr
+		end
+		-- the list usually carries the script text; if not, ask for the single script
+		local function sourceOf(s)
+			if type(s.script) == "string" and #s.script > 0 then return s.script end
+			if s.slug then
+				local data = getJson(BASE .. HttpService:UrlEncode(s.slug))
+				local sc = data and data.script
+				if type(sc) == "table" and type(sc.script) == "string" then return sc.script end
+				if data and data.result and type(data.result.script) == "table" and type(data.result.script.script) == "string" then return data.result.script.script end
+			end
+			return nil
+		end
+		local function withSource(s, fn)
+			Status("Getting " .. tostring(s.title) .. "...")
+			task.spawn(function()
+				local src = sourceOf(s)
+				if src then fn(src) else Status("ScriptBlox didn't return the script text for that one", false) end
+			end)
+		end
+
+		local function hubCard(s, order)
+			local f = New("Frame", { Size = UDim2.new(1, 0, 0, 54), BackgroundColor3 = K.panel, BorderSizePixel = 0, LayoutOrder = order }, hubList)
+			New("UICorner", { CornerRadius = UDim.new(0, 4) }, f)
+			New("TextLabel", { Position = UDim2.fromOffset(10, 6), Size = UDim2.new(1, -250, 0, 20), BackgroundTransparency = 1, Text = tostring(s.title or "Untitled"), Font = FONT_B, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, f)
+			local tags = {}
+			if s.isUniversal then tags[#tags + 1] = '<font color="#8fd0ff">UNIVERSAL</font>' end
+			if s.verified then tags[#tags + 1] = '<font color="#6ed282">VERIFIED</font>' end
+			if s.key then tags[#tags + 1] = '<font color="#ffbe50">KEY</font>' end
+			if s.isPatched then tags[#tags + 1] = '<font color="#ff6969">PATCHED</font>' end
+			local gname = s.game and s.game.name or "Unknown game"
+			New("TextLabel", { Position = UDim2.fromOffset(10, 28), Size = UDim2.new(1, -250, 0, 18), BackgroundTransparency = 1, RichText = true, Text = (tostring(gname):gsub("[<>&]", "")) .. "  -  " .. tostring(s.views or 0) .. " views" .. (#tags > 0 and ("   " .. table.concat(tags, "  ")) or ""), Font = FONT, TextSize = 11, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, f)
+			local function mini(text, xo, cb, primary)
+				local b = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, xo, 0.5, 0), Size = UDim2.fromOffset(70, 28), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = text, Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, f)
+				New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+				if primary then acc(b, "BackgroundColor3") else hov(b, K.btn, K.btnHi) end
+				b.MouseButton1Click:Connect(cb)
+			end
+			mini("Run", -8 - 152, function() withSource(s, function(src) runSource(src, tostring(s.title)) end) end, true)
+			mini("Edit", -8 - 76, function()
+				withSource(s, function(src)
+					addTab(tostring(s.title):sub(1, 18), src)
+					setPage("exec")
+					Status("Opened " .. tostring(s.title))
+				end)
+			end)
+			mini("Copy", -8, function()
+				withSource(s, function(src)
+					if type(setclipboard) == "function" then setclipboard(src); Status("Copied " .. tostring(s.title)) else Status("This executor has no setclipboard", false) end
+				end)
+			end)
+		end
+
+		local function hubLoad()
+			if hubBusy then return end
+			hubBusy = true
+			hubStatus("Loading...")
+			task.spawn(function()
+				local url
+				if hubQuery ~= "" then
+					url = BASE .. "search?q=" .. HttpService:UrlEncode(hubQuery) .. "&page=" .. hubPage .. "&max=20&mode=free"
+				else
+					url = BASE .. "fetch?page=" .. hubPage .. "&max=20&mode=free"
+				end
+				local data, err = getJson(url)
+				hubBusy = false
+				if not hubList.Parent then return end
+				if not data then return hubStatus("Could not reach ScriptBlox (" .. tostring(err) .. ")", false) end
+				if not data.result then return hubStatus(tostring(data.message or "ScriptBlox sent back something unexpected"), false) end
+				hubTotal = data.result.totalPages or 1
+				for _, c in ipairs(hubList:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+				local list = data.result.scripts or {}
+				for i, s in ipairs(list) do hubCard(s, i) end
+				hubList.CanvasPosition = Vector2.zero
+				hubStatus((#list == 0 and "No results. " or "") .. "Page " .. hubPage .. " of " .. hubTotal, #list > 0)
+			end)
+		end
+		local function hubGo(q, pg)
+			hubQuery, hubPage = q, math.max(1, pg)
+			hubLoad()
+		end
+		button(pgH, "Search", 308, 0, 80, 30, function() hubGo(hubSearch.Text, 1) end, true)
+		button(pgH, "Latest", 396, 0, 80, 30, function() hubSearch.Text = ""; hubGo("", 1) end)
+		hubSearch.FocusLost:Connect(function(enter) if enter then hubGo(hubSearch.Text, 1) end end)
+		button(pgH, "Prev", CW - 170, 0, 80, 30, function() if hubPage > 1 then hubGo(hubQuery, hubPage - 1) end end)
+		button(pgH, "Next", CW - 80, 0, 80, 30, function() if hubPage < hubTotal then hubGo(hubQuery, hubPage + 1) end end)
+		local hubLoaded = false
+
+		-- ================================================================================================
+		-- settings page
+		-- ================================================================================================
+		local pgS = pages.set
+		local setScroll = New("ScrollingFrame", { Size = UDim2.fromOffset(CW, CH), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 5, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, pgS)
+		New("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, setScroll)
+		New("UIPadding", { PaddingRight = UDim.new(0, 10) }, setScroll)
+		local SECTIONS = {
+			{ "EDITOR", { "Text Size", "Font", "Line Numbers", "Line Highlight", "Syntax Colors" } },
+			{ "TYPING", { "Auto Pairs", "Autocomplete", "Suggestions" } },
+			{ "APPEARANCE", { "Accent" } },
+			{ "CONSOLE", { "Capture Output", "Console Lines" } },
+		}
+		local specs = {}
+		for _, s in ipairs(m.Settings) do specs[s.Name] = s end
+		local buildSettings
+		local function changed(name)
+			if m._restyle then m._restyle(name) end
+			buildSettings()
+		end
+		local function stepBtn(parent, text, xo, cb)
+			local b = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, xo, 0.5, 0), Size = UDim2.fromOffset(26, 26), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = text, Font = FONT_B, TextSize = 15, TextColor3 = WHITE }, parent)
+			New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+			hov(b, K.btn, K.btnHi)
+			b.MouseButton1Click:Connect(cb)
+		end
+		buildSettings = function()
+			for _, c in ipairs(setScroll:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+			local order = 0
+			for _, sec in ipairs(SECTIONS) do
+				order += 1
+				New("TextLabel", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, Text = sec[1], Font = FONT_B, TextSize = 11, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Bottom, LayoutOrder = order }, setScroll)
+				for _, name in ipairs(sec[2]) do
+					local s = specs[name]
+					if s then
+						order += 1
+						local row = New("Frame", { Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = K.panel, BorderSizePixel = 0, LayoutOrder = order }, setScroll)
+						New("UICorner", { CornerRadius = UDim.new(0, 4) }, row)
+						New("TextLabel", { Position = UDim2.fromOffset(12, 5), Size = UDim2.new(1, -240, 0, 18), BackgroundTransparency = 1, Text = name, Font = FONT_B, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left }, row)
+						New("TextLabel", { Position = UDim2.fromOffset(12, 23), Size = UDim2.new(1, -240, 0, 16), BackgroundTransparency = 1, Text = s.Desc or "", Font = FONT, TextSize = 11, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, row)
+						if s.Type == "Toggle" then
+							local on = V[name] == true
+							local pill = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(44, 22), BackgroundColor3 = on and accentColor() or K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = "" }, row)
+							New("UICorner", { CornerRadius = UDim.new(1, 0) }, pill)
+							New("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, on and 24 or 3, 0.5, 0), Size = UDim2.fromOffset(17, 17), BackgroundColor3 = WHITE, BorderSizePixel = 0 }, pill)
+							local knob = pill:FindFirstChildOfClass("Frame")
+							New("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
+							pill.MouseButton1Click:Connect(function() V[name] = not V[name]; changed(name) end)
+						elseif s.Type == "Mode" then
+							local b = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(120, 26), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = tostring(V[name]), Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, row)
+							New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+							hov(b, K.btn, K.btnHi)
+							b.MouseButton1Click:Connect(function()
+								local o = type(s.Options) == "function" and s.Options() or s.Options
+								local idx = table.find(o, V[name]) or 0
+								V[name] = o[idx % #o + 1]
+								changed(name)
+							end)
+						elseif s.Type == "Slider" then
+							New("TextLabel", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -46, 0.5, 0), Size = UDim2.fromOffset(60, 22), BackgroundTransparency = 1, Text = tostring(V[name]), Font = FONT_B, TextSize = 13, TextColor3 = WHITE }, row)
+							local step = s.Step or 1
+							stepBtn(row, "+", -12, function() V[name] = math.min(s.Max, V[name] + step); changed(name) end)
+							stepBtn(row, "-", -108, function() V[name] = math.max(s.Min, V[name] - step); changed(name) end)
+						end
+					end
+				end
+			end
+			order += 1
+			local reset = button(setScroll, "Reset to defaults", 0, 0, 160, 30, function()
+				for _, s in pairs(specs) do V[s.Name] = s.Default end
+				changed("Text Size")
+			end)
+			reset.LayoutOrder = order
+			reset.Size = UDim2.new(0, 160, 0, 32)
+		end
+
+		-- ================================================================================================
+		-- sidebar and page switching
+		-- ================================================================================================
+		local TITLES = { exec = "Execution", console = "Console", hub = "Script Hub", set = "Settings" }
+		local sideBtns = {}
+		setPage = function(p)
+			for k, f in pairs(pages) do f.Visible = k == p end
+			title.Text = TITLES[p]
+			for k, s in pairs(sideBtns) do
+				s.btn.BackgroundColor3 = (k == p) and K.main or K.side
+				s.bar.Visible = k == p
+			end
+			if p == "exec" then fillPanel()
+			elseif p == "set" then buildSettings()
+			elseif p == "hub" and not hubLoaded then hubLoaded = true; hubGo("", 1)
+			elseif p == "console" then task.defer(function() logScroll.CanvasPosition = Vector2.new(0, 1e6) end) end
+			m._page = p
+		end
+		local IC = rgb(215, 215, 220)
+		local function ib(c, x, y, w, h)
+			return New("Frame", { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BackgroundColor3 = IC, BorderSizePixel = 0 }, c)
+		end
+		local function sideBtn(key, idx, draw)
+			local b = New("TextButton", { Position = UDim2.fromOffset(0, (idx - 1) * 60), Size = UDim2.new(1, 0, 0, 59), BackgroundColor3 = K.side, BorderSizePixel = 0, AutoButtonColor = false, Text = "" }, side)
+			New("Frame", { Position = UDim2.new(0, 0, 1, -1), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = K.line, BorderSizePixel = 0 }, b)
+			local bar = acc(New("Frame", { Size = UDim2.new(0, 3, 1, 0), BorderSizePixel = 0, Visible = false }, b), "BackgroundColor3")
+			local c = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.52, 0.5), Size = UDim2.fromOffset(28, 28), BackgroundTransparency = 1 }, b)
+			draw(c)
+			b.MouseButton1Click:Connect(function() setPage(key) end)
+			sideBtns[key] = { btn = b, bar = bar }
+		end
+		-- the Execution icon: a square with its top-right corner open and a stroke through the gap
+		sideBtn("exec", 1, function(c)
+			ib(c, 1, 5, 2, 21)
+			ib(c, 1, 24, 23, 2)
+			ib(c, 1, 5, 14, 2)
+			ib(c, 22, 14, 2, 12)
+			local d = ib(c, 0, 0, 17, 3)
+			d.AnchorPoint = Vector2.new(0.5, 0.5)
+			d.Position = UDim2.fromOffset(17, 11)
+			d.Rotation = -45
+			ib(c, 22, 2, 5, 2)
+			ib(c, 25, 2, 2, 5)
+		end)
+		sideBtn("console", 2, function(c)
+			New("TextLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = ">_", Font = Enum.Font.Code, TextSize = 24, TextColor3 = IC }, c)
+		end)
+		sideBtn("hub", 3, function(c)
+			local g = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(25, 25), BackgroundTransparency = 1 }, c)
+			New("UICorner", { CornerRadius = UDim.new(1, 0) }, g)
+			New("UIStroke", { Color = IC, Thickness = 2 }, g)
+			local e = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(11, 25), BackgroundTransparency = 1 }, c)
+			New("UICorner", { CornerRadius = UDim.new(1, 0) }, e)
+			New("UIStroke", { Color = IC, Thickness = 2 }, e)
+			ib(c, 1, 13, 26, 2)
+		end)
+		sideBtn("set", 4, function(c)
+			for k = 0, 2 do
+				ib(c, 0, 5 + k * 9, 28, 2)
+				ib(c, 4 + ((k * 11) % 17), 2 + k * 9, 4, 8)
+			end
+		end)
+
 		function m._restyle(name)
+			codeFont = Enum.Font[V.Font] or Enum.Font.Code
 			local ts = V["Text Size"]
 			box.TextSize, hl.TextSize, gutLbl.TextSize = ts, ts, ts
+			box.Font, hl.Font, gutLbl.Font = codeFont, codeFont, codeFont
 			measure()
+			local g = gw()
+			gutter.Visible = g > 0
+			scroll.Position = UDim2.fromOffset(g, 0)
+			scroll.Size = UDim2.new(1, -g, 1, 0)
+			paintAccents()
 			if name == "Autocomplete" and not V.Autocomplete then hidePopup() end
+			if name == "Console Lines" then
+				while #m._log > (V["Console Lines"] or 200) do
+					local old = table.remove(m._log, 1)
+					if old.gui then old.gui:Destroy() end
+				end
+			end
 			queueRefresh()
 		end
 
 		measure()
-		box.TextSize, hl.TextSize, gutLbl.TextSize = V["Text Size"], V["Text Size"], V["Text Size"]
 		renderTabs()
 		setText(tabs[cur].text, #tabs[cur].text + 1)
-		setPage("exec")
+		m._restyle("init")
+		setPage(m._page or "exec")
 		setOpen(true)
 		m._getText = function() tabs[cur].text = box.Text end
 	end,
@@ -6334,11 +6732,10 @@ Module{ Name = "Unload", Category = "Settings", Desc = "Completely removes Zenit
 -- high slider values + config file (writefile / readfile from the executor's file library)
 ----------------------------------------------------------------------
 do
-	local FILE = "ZenithConfig.json"
+	local FILE = ui.Dir .. "/Config.json"
 	local HttpService = game:GetService("HttpService")
 	ui.ConfigFile = FILE
-	ui.SessionFile = "ZenithSession.json"
-	ui.KeepFile = "ZenithKeep.txt"
+	ui.StateFile = ui.Dir .. "/State.json" -- keep flag and the teleport session, in one small file
 	ui.SourceUrl = "https://raw.githubusercontent.com/GeniusBillionare/Zenith/refs/heads/main/src/main.luau"
 	ui.CanFS = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
 	ui.SliderRows = {}
@@ -6394,8 +6791,9 @@ do
 
 	-- returns the saved config, or nil when there is no file / it can't be read (defaults are used then)
 	function ui.ReadConfig(file)
-		file = file or FILE
 		if not ui.CanFS then return nil end
+		file = file or ui.FindFile({ FILE, ui.Dir .. "/ZenithConfig.json" })
+		if not file then return nil end
 		local okF, exists = pcall(isfile, file)
 		if not okF or not exists then return nil end
 		local ok, data = pcall(function() return HttpService:JSONDecode(readfile(file)) end)
@@ -6453,7 +6851,18 @@ do
 
 	-- Keep Across Teleports: queue_on_teleport only runs after a teleport / rejoin from this game, never on a
 	-- normal join, and the queued code does nothing unless the keep flag file still says "1".
-	local PAYLOAD = 'if isfile("ZenithKeep.txt") and readfile("ZenithKeep.txt") == "1" then loadstring(game:HttpGet("' .. ui.SourceUrl .. '"))() end'
+	function ui.ReadState()
+		if not ui.CanFS then return {} end
+		local ok, d = pcall(function() return HttpService:JSONDecode(readfile(ui.StateFile)) end)
+		return (ok and type(d) == "table") and d or {}
+	end
+	function ui.WriteState(patch)
+		if not ui.CanFS then return end
+		local d = ui.ReadState()
+		for k, v in pairs(patch) do if v == false and k == "session" then d[k] = nil else d[k] = v end end
+		ui.WriteFile(ui.StateFile, HttpService:JSONEncode(d))
+	end
+	local PAYLOAD = 'local ok, d = pcall(function() return game:GetService("HttpService"):JSONDecode(readfile("' .. ui.StateFile .. '")) end) if ok and type(d) == "table" and d.keep == true then loadstring(game:HttpGet("' .. ui.SourceUrl .. '"))() end'
 	function ui.QueuePersist()
 		if ui._queued then return end
 		if type(queue_on_teleport) ~= "function" then
@@ -6468,21 +6877,21 @@ do
 			ui.Notify("Keeping settings needs an executor with file functions", false)
 			return
 		end
-		pcall(writefile, ui.KeepFile, on and "1" or "0")
+		ui.WriteState({ keep = on and true or false })
 		if on then
 			ui.QueuePersist()
 		end
 	end
 
 	-- per-game configs live together in one file; the game is identified by its universe id
-	ui.GamesFile = "ZenithGames.json"
+	ui.GamesFile = ui.Dir .. "/Games.json"
 	ui.GameKey = tostring(game.GameId ~= 0 and game.GameId or game.PlaceId)
 	function ui.ReadGames()
 		local list = {}
 		if not ui.CanFS then return list end
-		local okF, exists = pcall(isfile, ui.GamesFile)
-		if not okF or not exists then return list end
-		local ok, data = pcall(function() return HttpService:JSONDecode(readfile(ui.GamesFile)) end)
+		local gf = ui.FindFile({ ui.GamesFile, ui.Dir .. "/ZenithGames.json" })
+		if not gf then return list end
+		local ok, data = pcall(function() return HttpService:JSONDecode(readfile(gf)) end)
 		if ok and type(data) == "table" and type(data.games) == "table" then
 			for _, g in ipairs(data.games) do
 				if type(g) == "table" and type(g.id) == "string" and type(g.name) == "string" and type(g.cfg) == "table" and type(g.cfg.modules) == "table" then
@@ -6494,7 +6903,7 @@ do
 	end
 	function ui.WriteGames()
 		if not ui.CanFS then return false end
-		return (pcall(function() writefile(ui.GamesFile, HttpService:JSONEncode({ games = ui.Games })) end))
+		return (ui.WriteFile(ui.GamesFile, HttpService:JSONEncode({ games = ui.Games })))
 	end
 	ui.Games = ui.ReadGames()
 	function ui.FindGame(id)
@@ -6502,7 +6911,8 @@ do
 	end
 
 	-- a session file written right before a teleport (under 2 minutes old) beats the saved config once
-	local cfg = ui.ReadConfig(ui.SessionFile)
+	local cfg = ui.ReadState().session
+	if type(cfg) ~= "table" or type(cfg.modules) ~= "table" then cfg = nil end
 	if cfg and type(cfg.t) == "number" and math.abs(os.time() - cfg.t) < 120 then
 		ui.FromSession = true
 	else
@@ -6511,7 +6921,7 @@ do
 		if g then
 			cfg, ui.GameLoaded = g.cfg, g.name
 		else
-			cfg = ui.ReadConfig() or ui.ReadConfig("AerovoltConfig.json")
+			cfg = ui.ReadConfig()
 		end
 	end
 	ui.Config = cfg
@@ -7897,7 +8307,7 @@ function ui.SaveConfig()
 		return
 	end
 	local ok, err = pcall(function()
-		writefile(ui.ConfigFile, game:GetService("HttpService"):JSONEncode(ui.BuildConfig()))
+		assert(ui.WriteFile(ui.ConfigFile, game:GetService("HttpService"):JSONEncode(ui.BuildConfig())))
 	end)
 	if ok then
 		ui.Notify("Settings saved", true)
@@ -7913,7 +8323,7 @@ function ui.SaveSession()
 	pcall(function()
 		local cfg = ui.BuildConfig()
 		cfg.t = os.time()
-		writefile(ui.SessionFile, game:GetService("HttpService"):JSONEncode(cfg))
+		ui.WriteState({ session = cfg })
 	end)
 end
 
