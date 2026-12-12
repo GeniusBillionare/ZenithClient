@@ -3734,7 +3734,7 @@ do
 				for w in pairs(Ed.Funcs) do items[#items + 1] = { s = w, kind = "global", call = true } end
 				for w in pairs(Ed.Objs) do items[#items + 1] = { s = w, kind = "global" } end
 				for w in pairs(Ed.Control) do items[#items + 1] = { s = w, kind = "keyword" } end
-				for w in pairs(Ed.Decl) do items[#items + 1] = { s = w, kind = "keyword" } end
+				for w in pairs(Ed.Decl) do items[#items + 1] = { s = w, kind = "keyword", call = (w == "function") } end
 				for w in pairs(Ed.Const) do items[#items + 1] = { s = w, kind = "keyword" } end
 				items[#items + 1] = { s = "self", kind = "keyword" }
 				-- loadstring with the HttpGet boilerplate already written, cursor between the quotes
@@ -3787,7 +3787,7 @@ do
 	Ed.TextService = game:GetService("TextService")
 end
 
-Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor window with line numbers, Studio colors, auto-closing brackets and quotes, auto end and autocomplete that reads your game. Use the little tab on the left of your screen to open and close it. Ctrl+Enter runs the script.",
+Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor window with tabs, a saved-scripts list, snippets, line numbers, Studio colors, auto-closing brackets and quotes, auto end and autocomplete that reads your game. Use the little tab on the left of your screen to open and close it. Ctrl+Enter runs the script.",
 	Settings = {
 		Slider("Text Size", 10, 24, 1, 14, "Size of the code."),
 		Toggle("Syntax Colors", true, "Colors keywords, strings, numbers and comments like Roblox Studio."),
@@ -3799,32 +3799,54 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 		local Ed, V = ui.Ed, m.Values
 		local Closers = Ed.Closers
 		local FONTC = Enum.Font.Code
-		local BG, BAR, TITLEC, GUT = Color3.fromRGB(37, 37, 37), Color3.fromRGB(45, 45, 45), Color3.fromRGB(30, 30, 30), Color3.fromRGB(110, 110, 110)
-		local TEXTC = Color3.fromRGB(204, 204, 204)
-		local W, H, TITLE, TOOL, STAT, GW = 700, 440, 28, 32, 22, 46
+		local function rgb(r, g, b) return Color3.fromRGB(r, g, b) end
+		local K = {
+			bg = rgb(38, 38, 38), side = rgb(31, 31, 31), main = rgb(44, 44, 44), edit = rgb(36, 36, 36), gut = rgb(46, 46, 46), cur = rgb(56, 56, 58),
+			btn = rgb(58, 58, 58), btnHi = rgb(76, 76, 78), line = rgb(24, 24, 24), tab = rgb(78, 78, 78), dim = rgb(150, 150, 156), text = rgb(204, 204, 204),
+			num = rgb(135, 135, 140), panel = rgb(42, 42, 42), pick = rgb(70, 70, 74), sel = rgb(40, 96, 190),
+		}
+		local W, H = 790, 420
 		local vp = Camera.ViewportSize
 		if vp.X < 400 then vp = Vector2.new(1280, 720) end
 		W, H = math.min(W, vp.X - 40), math.min(H, vp.Y - 40)
-		local EDY, EDH = TITLE + TOOL, H - TITLE - TOOL - STAT
+		local STRIP, SBW, PANW, GW = 8, 52, 168, 46
+		local LEFT = SBW + 12
+		local PANX = W - PANW - 10
+		local EW = PANX - LEFT - 8
+		local TABY = STRIP + 46
+		local EDY = TABY + 26
+		local BOTY = H - 46
+		local EDH = BOTY - EDY - 8
 
-		local win = New("Frame", { Name = "ZenithExecutor", Position = m._pos or UDim2.fromOffset(math.floor((vp.X - W) / 2), math.floor((vp.Y - H) / 2)), Size = UDim2.fromOffset(W, H), BackgroundColor3 = BG, BorderSizePixel = 0, ClipsDescendants = true, ZIndex = 10 }, ui.Gui)
-		New("UICorner", { CornerRadius = UDim.new(0, 6) }, win)
+		local win = New("Frame", { Name = "ZenithExecutor", Position = m._pos or UDim2.fromOffset(math.floor((vp.X - W) / 2), math.floor((vp.Y - H) / 2)), Size = UDim2.fromOffset(W, H), BackgroundColor3 = K.main, BorderSizePixel = 0, ClipsDescendants = true, ZIndex = 10 }, ui.Gui)
+		New("UICorner", { CornerRadius = UDim.new(0, 5) }, win)
 		m._win = win
 
-		-- title bar (drag it to move the window)
-		local title = New("Frame", { Size = UDim2.new(1, 0, 0, TITLE), BackgroundColor3 = TITLEC, BorderSizePixel = 0 }, win)
-		local acc = New("Frame", { Position = UDim2.new(0, 0, 1, -2), Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0 }, title)
-		Reg(acc, "BackgroundColor3")
-		New("TextLabel", { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -50, 1, 0), BackgroundTransparency = 1, Text = "Zenith Executor", Font = FONT_B, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left }, title)
-		title.InputBegan:Connect(function(i)
+		-- the colored strip along the top; drag the strip or the title to move the window
+		local strip = New("Frame", { Size = UDim2.new(1, 0, 0, STRIP), BorderSizePixel = 0 }, win)
+		Reg(strip, "BackgroundColor3")
+		local dragZone = New("Frame", { Size = UDim2.new(1, -80, 0, STRIP + 44), BackgroundTransparency = 1 }, win)
+		dragZone.InputBegan:Connect(function(i)
 			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
 				ui.BeginDrag(win, i, function() m._pos = win.Position end)
 			end
 		end)
-		local closeB = New("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -4, 0, 2), Size = UDim2.fromOffset(24, 22), BackgroundTransparency = 1, Text = "X", Font = FONT_B, TextSize = 13, TextColor3 = C_LIGHT }, title)
+		local function ctl(text, xo)
+			return New("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, xo, 0, STRIP + 6), Size = UDim2.fromOffset(28, 24), BackgroundTransparency = 1, Text = text, Font = FONT_B, TextSize = 15, TextColor3 = K.dim, ZIndex = 3 }, win)
+		end
+		local closeB, minB = ctl("X", -8), ctl("-", -38)
 
-		-- side tab
-		local tab = New("TextButton", { Name = "ZenithExecutorTab", AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(18, 70), BackgroundColor3 = BAR, BorderSizePixel = 0, Text = "<", Font = FONT_B, TextSize = 14, TextColor3 = WHITE, ZIndex = 11, AutoButtonColor = true }, ui.Gui)
+		-- sidebar
+		local side = New("Frame", { Position = UDim2.fromOffset(0, STRIP), Size = UDim2.new(0, SBW, 1, -STRIP), BackgroundColor3 = K.side, BorderSizePixel = 0 }, win)
+		local title = New("TextLabel", { Position = UDim2.fromOffset(LEFT, STRIP + 4), Size = UDim2.fromOffset(220, 40), BackgroundTransparency = 1, Text = "Execution", Font = Enum.Font.SourceSansLight, TextSize = 32, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left }, win)
+		local statL = New("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -84, 0, STRIP + 14), Size = UDim2.new(1, -(LEFT + 230) - 84, 0, 22), BackgroundTransparency = 1, Text = "Ready", Font = FONT, TextSize = 12, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Right, TextTruncate = Enum.TextTruncate.AtEnd }, win)
+		local function Status(text, good)
+			statL.Text = text
+			statL.TextColor3 = good == false and rgb(255, 130, 130) or K.dim
+		end
+
+		-- side tab (opens and closes the window)
+		local tab = New("TextButton", { Name = "ZenithExecutorTab", AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(18, 70), BackgroundColor3 = K.side, BorderSizePixel = 0, Text = "<", Font = FONT_B, TextSize = 14, TextColor3 = WHITE, ZIndex = 11, AutoButtonColor = true }, ui.Gui)
 		New("UICorner", { CornerRadius = UDim.new(0, 6) }, tab)
 		local tabLine = New("Frame", { Size = UDim2.new(0, 2, 1, 0), BorderSizePixel = 0 }, tab)
 		Reg(tabLine, "BackgroundColor3")
@@ -3835,39 +3857,19 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 		end
 		tab.MouseButton1Click:Connect(function() setOpen(not win.Visible) end)
 		closeB.MouseButton1Click:Connect(function() setOpen(false) end)
+		minB.MouseButton1Click:Connect(function() setOpen(false) end)
 
-		-- toolbar
-		local tool = New("Frame", { Position = UDim2.fromOffset(0, TITLE), Size = UDim2.new(1, 0, 0, TOOL), BackgroundColor3 = BAR, BorderSizePixel = 0 }, win)
-		local function btn(text, x, w, cb, accent)
-			local b = New("TextButton", { Position = UDim2.fromOffset(x, 4), Size = UDim2.fromOffset(w, 24), BackgroundColor3 = Color3.fromRGB(62, 62, 62), BorderSizePixel = 0, Text = text, Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, tool)
-			New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
-			if accent then Reg(b, "BackgroundColor3") end
-			b.MouseButton1Click:Connect(cb)
-			return b
-		end
-		-- one path box for both Save and Load: press the button, type a path, press Enter
-		local pathBox = New("TextBox", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 4), Size = UDim2.fromOffset(330, 24), BackgroundColor3 = BG, BorderSizePixel = 0, ClearTextOnFocus = false, Font = FONT, TextSize = 12, TextColor3 = WHITE, PlaceholderText = "Press Save or Load, then type a path", PlaceholderColor3 = C_DIM, Text = m._path or "", TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true }, tool)
-		New("UICorner", { CornerRadius = UDim.new(0, 4) }, pathBox)
-		New("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }, pathBox)
-
-		-- editor
-		local edit = New("Frame", { Position = UDim2.fromOffset(0, EDY), Size = UDim2.new(1, 0, 0, EDH), BackgroundColor3 = BG, BorderSizePixel = 0, ClipsDescendants = true }, win)
-		local gutter = New("Frame", { Size = UDim2.new(0, GW, 1, 0), BackgroundColor3 = BG, BorderSizePixel = 0, ClipsDescendants = true }, edit)
-		local gutLbl = New("TextLabel", { Position = UDim2.fromOffset(0, 2), Size = UDim2.new(1, -8, 0, 20), BackgroundTransparency = 1, Font = FONTC, TextSize = 14, TextColor3 = GUT, TextXAlignment = Enum.TextXAlignment.Right, TextYAlignment = Enum.TextYAlignment.Top, Text = "1" }, gutter)
-		local scroll = New("ScrollingFrame", { Position = UDim2.fromOffset(GW, 0), Size = UDim2.new(1, -GW, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 8, ScrollBarImageColor3 = Color3.fromRGB(90, 90, 96), CanvasSize = UDim2.fromOffset(0, 0), ScrollingDirection = Enum.ScrollingDirection.XY, ElasticBehavior = Enum.ElasticBehavior.Never }, edit)
-		local box = New("TextBox", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, MultiLine = true, ClearTextOnFocus = false, TextWrapped = false, Font = FONTC, TextSize = 14, TextColor3 = TEXTC, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 1 }, scroll)
+		-- ---- editor ----------------------------------------------------------------------------------------------
+		local tabHolder = New("Frame", { Position = UDim2.fromOffset(LEFT, TABY), Size = UDim2.fromOffset(EW, 22), BackgroundTransparency = 1 }, win)
+		New("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, tabHolder)
+		local edit = New("Frame", { Position = UDim2.fromOffset(LEFT, EDY), Size = UDim2.fromOffset(EW, EDH), BackgroundColor3 = K.edit, BorderSizePixel = 0, ClipsDescendants = true }, win)
+		local gutter = New("Frame", { Size = UDim2.new(0, GW, 1, 0), BackgroundColor3 = K.gut, BorderSizePixel = 0, ClipsDescendants = true }, edit)
+		local gutLbl = New("TextLabel", { Position = UDim2.fromOffset(0, 2), Size = UDim2.new(1, -10, 0, 20), BackgroundTransparency = 1, Font = FONTC, TextSize = 14, TextColor3 = K.num, TextXAlignment = Enum.TextXAlignment.Right, TextYAlignment = Enum.TextYAlignment.Top, Text = "1" }, gutter)
+		local scroll = New("ScrollingFrame", { Position = UDim2.fromOffset(GW, 0), Size = UDim2.new(1, -GW, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 8, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), ScrollingDirection = Enum.ScrollingDirection.XY, ElasticBehavior = Enum.ElasticBehavior.Never }, edit)
+		local curLine = New("Frame", { Position = UDim2.fromOffset(0, 2), Size = UDim2.fromOffset(100, 16), BackgroundColor3 = K.cur, BorderSizePixel = 0, ZIndex = 0 }, scroll)
+		local box = New("TextBox", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, MultiLine = true, ClearTextOnFocus = false, TextWrapped = false, Font = FONTC, TextSize = 14, TextColor3 = K.text, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 1 }, scroll)
 		-- the colored copy of the text is drawn on top of the real box
-		local hl = New("TextLabel", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, RichText = true, TextWrapped = false, Font = FONTC, TextSize = 14, TextColor3 = TEXTC, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 2, Active = false }, scroll)
-
-		-- status bar
-		local stat = New("Frame", { Position = UDim2.new(0, 0, 1, -STAT), Size = UDim2.new(1, 0, 0, STAT), BorderSizePixel = 0 }, win)
-		Reg(stat, "BackgroundColor3")
-		local statL = New("TextLabel", { Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -170, 1, 0), BackgroundTransparency = 1, Text = "Ready", Font = FONT, TextSize = 12, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, stat)
-		local posL = New("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 0), Size = UDim2.fromOffset(160, STAT), BackgroundTransparency = 1, Text = "Ln 1, Col 1", Font = FONT, TextSize = 12, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Right }, stat)
-		local function Status(text, good)
-			statL.Text = text
-			statL.TextColor3 = good == false and Color3.fromRGB(255, 205, 205) or WHITE
-		end
+		local hl = New("TextLabel", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, RichText = true, TextWrapped = false, Font = FONTC, TextSize = 14, TextColor3 = K.text, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 2, Active = false }, scroll)
 
 		-- size of one character, so the cursor and the suggestion list can be placed
 		local charW, lineH = 8, 16
@@ -3879,17 +3881,16 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			if charW < 3 or lineH < 4 then charW, lineH = ts * 0.55, ts + 2 end
 		end
 
-		local busy, prevText = false, ""
+		local busy, prevText, lastCursor = false, "", 1
 		local ROWS, ROWH = 8, 20
-		local KCOL = { ["local"] = Color3.fromRGB(204, 204, 204), func = Color3.fromRGB(253, 251, 172), child = Color3.fromRGB(150, 220, 150), prop = Color3.fromRGB(97, 161, 241), event = Color3.fromRGB(255, 198, 0), method = Color3.fromRGB(190, 140, 240), enum = Color3.fromRGB(255, 198, 0), global = Color3.fromRGB(132, 214, 247), class = Color3.fromRGB(132, 214, 247), keyword = Color3.fromRGB(248, 109, 124) }
+		local KCOL = { ["local"] = rgb(204, 204, 204), func = rgb(253, 251, 172), child = rgb(150, 220, 150), prop = rgb(97, 161, 241), event = rgb(255, 198, 0), method = rgb(190, 140, 240), enum = rgb(255, 198, 0), global = rgb(132, 214, 247), class = rgb(132, 214, 247), keyword = rgb(248, 109, 124) }
 		local KLET = { ["local"] = "v", func = "f", child = "o", prop = "p", event = "e", method = "m", enum = "n", global = "g", class = "c", keyword = "k" }
-		local popup = New("Frame", { Visible = false, Size = UDim2.fromOffset(220, 20), BackgroundColor3 = BAR, BorderSizePixel = 0, ZIndex = 5 }, edit)
-		New("UICorner", { CornerRadius = UDim.new(0, 4) }, popup)
-		New("UIStroke", { Color = Color3.fromRGB(80, 80, 84), Thickness = 1 }, popup)
+		local popup = New("Frame", { Visible = false, Size = UDim2.fromOffset(220, 20), BackgroundColor3 = K.main, BorderSizePixel = 0, ZIndex = 5 }, edit)
+		New("UIStroke", { Color = K.line, Thickness = 1 }, popup)
 		New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, popup)
 		local sugg, sel, top, suggKey, quietAt, lastRes, navAt = {}, 1, 1, "", 0, nil, 0
 		local rows = {}
-		local SELC, NORMC = Color3.fromRGB(14, 99, 156), BAR
+		local SELC, NORMC = K.sel, K.main
 
 		local queueRefresh
 		local function setText(text, cursor)
@@ -3897,6 +3898,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			box.Text = text
 			box.CursorPosition = math.clamp(cursor, 1, #text + 1)
 			prevText = text
+			lastCursor = math.clamp(cursor, 1, #text + 1)
 			busy = false
 			if queueRefresh then queueRefresh() end
 		end
@@ -3911,6 +3913,12 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			return nl, #before - lastNL
 		end
 
+		local function placeLine()
+			local l = cursorLC()
+			if l then curLine.Position = UDim2.fromOffset(0, 2 + l * lineH) end
+			curLine.Size = UDim2.fromOffset(box.Size.X.Offset, lineH)
+		end
+
 		local function fit()
 			local tb = box.TextBounds
 			local vw, vh = scroll.AbsoluteSize.X, scroll.AbsoluteSize.Y
@@ -3918,6 +3926,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			box.Size = UDim2.fromOffset(w, h)
 			hl.Size = box.Size
 			scroll.CanvasSize = UDim2.fromOffset(w + 8, h + 4)
+			placeLine()
 		end
 
 		local function reveal()
@@ -3984,16 +3993,20 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 
 		local function updatePopup()
 			if os.clock() - navAt < 0.15 then return end
-			if not V.Autocomplete or not box:IsFocused() or os.clock() - quietAt < 0.25 then return hidePopup() end
-			local ok, res = pcall(Ed.Complete, box.Text, box.CursorPosition)
+			-- a Tab or Enter was just typed: leave the list alone so the key can pick from it
+			local cur = box.CursorPosition
+			local lastCh = cur > 1 and box.Text:sub(cur - 1, cur - 1) or ""
+			if lastCh == "\t" or lastCh == "\n" then return end
+			if not V.Autocomplete or not box:IsFocused() or os.clock() - quietAt < 0.2 then return hidePopup() end
+			local ok, res = pcall(Ed.Complete, box.Text, cur)
 			if not ok or not res or #res.items == 0 then return hidePopup() end
 			if #res.items == 1 and res.items[1].s == res.word then return hidePopup() end
 			local names = {}
 			for k = 1, math.min(#res.items, 12) do names[k] = res.items[k].s end
 			local key = table.concat(names, ",") .. "#" .. #res.items .. "@" .. res.ws
 			lastRes = res
-			if key ~= suggKey then sugg, sel, top, suggKey = res.items, 1, 1, key end
-			-- put the list under the cursor, measured from where the text really is on screen
+			if key ~= suggKey then sugg, sel, top, suggKey = res.items, 1, 1, key else sugg = res.items end
+			-- put the list under the cursor
 			local l, c = cursorLC()
 			local lines = select(2, box.Text:gsub("\n", "")) + 1
 			local lh = lineH
@@ -4007,7 +4020,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			local y = 2 + (l + 1) * lh - cp.Y + 2
 			local h, w = popup.Size.Y.Offset, popup.Size.X.Offset
 			if y + h > EDH then y = 2 + l * lh - cp.Y - h - 2 end
-			x = math.clamp(x, 0, math.max(0, W - w - 6))
+			x = math.clamp(x, 0, math.max(0, EW - w - 6))
 			popup.Position = UDim2.fromOffset(math.floor(x), math.floor(math.max(0, y)))
 			popup.Visible = true
 		end
@@ -4026,10 +4039,10 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			local nums = table.create(lines)
 			for i = 1, lines do nums[i] = i end
 			gutLbl.Text = table.concat(nums, "\n")
-			gutLbl.Size = UDim2.new(1, -8, 0, lines * lineH + 4)
+			gutLbl.Size = UDim2.new(1, -10, 0, lines * lineH + 4)
 			fit()
-			local l, c = cursorLC()
-			posL.Text = l and ("Ln " .. (l + 1) .. ", Col " .. (c + 1) .. "   " .. lines .. " lines") or (lines .. " lines")
+			local c0 = box.CursorPosition
+			if c0 >= 1 then lastCursor = c0 end
 			reveal()
 			updatePopup()
 		end
@@ -4044,12 +4057,23 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 		local function typed(new, cur, ch)
 			local nxt, prv = new:sub(cur, cur), new:sub(cur - 2, cur - 2)
 			if ch == "\t" then
-				if #sugg > 0 and popup.Visible then
-					setText(new:sub(1, cur - 2) .. new:sub(cur), cur - 1)
+				local base = new:sub(1, cur - 2) .. new:sub(cur)
+				-- Tab picks the highlighted suggestion; with no list open it still tries to complete the word
+				if popup.Visible and sugg[sel] then
+					setText(base, cur - 1)
 					accept(sugg[sel])
-				else
-					setText(new:sub(1, cur - 2) .. "    " .. new:sub(cur), cur + 3)
+					return true
 				end
+				if V.Autocomplete then
+					local ok, res = pcall(Ed.Complete, base, cur - 1)
+					if ok and res and #res.items > 0 and not (#res.items == 1 and res.items[1].s == res.word) then
+						setText(base, cur - 1)
+						lastRes = res
+						accept(res.items[1])
+						return true
+					end
+				end
+				setText(new:sub(1, cur - 2) .. "    " .. new:sub(cur), cur + 3)
 				return true
 			end
 			if ch == "\n" then
@@ -4058,7 +4082,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 					m._run()
 					return true
 				end
-				if #sugg > 0 and popup.Visible then
+				if popup.Visible and sugg[sel] then
 					setText(new:sub(1, cur - 2) .. new:sub(cur), cur - 1)
 					accept(sugg[sel])
 					return true
@@ -4143,15 +4167,241 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 		box:GetPropertyChangedSignal("TextBounds"):Connect(fit)
 		box:GetPropertyChangedSignal("CursorPosition"):Connect(function()
 			if busy or box.CursorPosition < 1 then return end
+			lastCursor = box.CursorPosition
 			reveal()
+			placeLine()
 			updatePopup()
-			local l, col = cursorLC()
-			if l then posL.Text = "Ln " .. (l + 1) .. ", Col " .. (col + 1) end
 		end)
 		box.FocusLost:Connect(function() task.delay(0.15, function() if not box:IsFocused() then hidePopup() end end) end)
 		scroll:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
 			gutLbl.Position = UDim2.fromOffset(0, 2 - scroll.CanvasPosition.Y)
 			if popup.Visible then updatePopup() end
+		end)
+
+		-- ---- script tabs -----------------------------------------------------------------------------------------
+		local tabs = m._tabs
+		if not tabs then
+			tabs = { { name = "Script", text = "-- Zenith Executor\n-- Ctrl+Enter runs the script\n\nprint(\"Hello from Zenith\")\n" } }
+			m._tabs, m._cur, m._count = tabs, 1, 1
+		end
+		local cur = m._cur or 1
+		local renderTabs
+		local function loadTab(i)
+			cur, m._cur = i, i
+			setText(tabs[i].text, 1)
+			scroll.CanvasPosition = Vector2.zero
+			hidePopup()
+			renderTabs()
+		end
+		local function switchTab(i)
+			if i == cur or not tabs[i] then return end
+			tabs[cur].text = box.Text
+			loadTab(i)
+		end
+		local function addTab(name, text, path)
+			tabs[cur].text = box.Text
+			m._count = (m._count or #tabs) + 1
+			tabs[#tabs + 1] = { name = name or ("Script " .. m._count), text = text or "", path = path }
+			loadTab(#tabs)
+		end
+		local function closeTab(i)
+			if #tabs <= 1 then return end
+			tabs[cur].text = box.Text
+			table.remove(tabs, i)
+			if cur > i or cur > #tabs then cur = math.max(1, cur - 1) end
+			loadTab(cur)
+		end
+		renderTabs = function()
+			for _, c in ipairs(tabHolder:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+			for i, t in ipairs(tabs) do
+				local active = i == cur
+				local nameW = math.clamp(#t.name * 7 + 20, 52, 130)
+				local b = New("TextButton", { Size = UDim2.fromOffset(nameW + (#tabs > 1 and 18 or 0), 22), BackgroundColor3 = active and K.tab or K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = "", LayoutOrder = i }, tabHolder)
+				New("TextLabel", { Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -(#tabs > 1 and 26 or 10), 1, 0), BackgroundTransparency = 1, Text = t.name, Font = FONT, TextSize = 12, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, b)
+				b.MouseButton1Click:Connect(function() switchTab(i) end)
+				if #tabs > 1 then
+					local x = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -3, 0.5, 0), Size = UDim2.fromOffset(16, 16), BackgroundTransparency = 1, Text = "x", Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, b)
+					x.MouseButton1Click:Connect(function() closeTab(i) end)
+				end
+			end
+			if #tabs < 8 then
+				local p = New("TextButton", { Size = UDim2.fromOffset(22, 22), BackgroundColor3 = K.tab, BorderSizePixel = 0, AutoButtonColor = false, Text = "+", Font = FONT_B, TextSize = 14, TextColor3 = WHITE, LayoutOrder = #tabs + 1 }, tabHolder)
+				p.MouseButton1Click:Connect(function() addTab() end)
+			end
+		end
+
+		-- ---- running and saving ----------------------------------------------------------------------------------
+		local function runSource(src, label)
+			if src:match("^%s*$") then return Status("Nothing to run", false) end
+			if type(loadstring) ~= "function" then
+				Status("This executor has no loadstring", false)
+				return ui.Notify("This executor has no loadstring, so scripts can't be run here", false)
+			end
+			local fn, err = loadstring(src)
+			if not fn then
+				Status("Error: " .. tostring(err), false)
+				return ui.Notify("Script error: " .. tostring(err), false)
+			end
+			Status("Running " .. label .. "...")
+			task.spawn(function()
+				local t0 = os.clock()
+				local ok, e = pcall(fn)
+				if ok then Status(("Finished %s in %.1f ms"):format(label, (os.clock() - t0) * 1000))
+				else
+					Status("Runtime error: " .. tostring(e), false)
+					warn("[Zenith Executor] " .. tostring(e))
+				end
+			end)
+		end
+		function m._run() runSource(box.Text, "script") end
+
+		-- ---- the right-hand list (saved scripts, files, snippets, settings) ---------------------------------------
+		local panel = New("ScrollingFrame", { Position = UDim2.fromOffset(PANX, EDY), Size = UDim2.fromOffset(PANW, EDH), BackgroundColor3 = K.panel, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, win)
+		New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, panel)
+		New("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, panel)
+		local page, selPath, selName = "exec", nil, nil
+		local fillPanel
+
+		local function item(text, order, cb, picked)
+			local b = New("TextButton", { Size = UDim2.new(1, -2, 0, 24), BackgroundColor3 = picked and K.pick or K.panel, BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. text, Font = FONT, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = order }, panel)
+			b.MouseEnter:Connect(function() if not picked then b.BackgroundColor3 = K.btn end end)
+			b.MouseLeave:Connect(function() if not picked then b.BackgroundColor3 = K.panel end end)
+			b.MouseButton1Click:Connect(cb)
+			return b
+		end
+		local function note(text, order)
+			New("TextLabel", { Size = UDim2.new(1, -2, 0, 56), BackgroundTransparency = 1, Text = text, Font = FONT, TextSize = 12, TextColor3 = K.dim, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = order }, panel)
+		end
+
+		local function collect(dirs)
+			local files, seen = {}, {}
+			if type(listfiles) ~= "function" then return files end
+			for _, dir in ipairs(dirs) do
+				pcall(function()
+					for _, f in ipairs(listfiles(dir)) do
+						local nm = tostring(f):match("([^/\\]+)$")
+						local e = (nm and nm:match("%.(%w+)$") or ""):lower()
+						if nm and (e == "txt" or e == "lua" or e == "luau") and not seen[nm] then
+							seen[nm] = true
+							files[#files + 1] = { name = nm, path = tostring(f) }
+						end
+					end
+				end)
+			end
+			table.sort(files, function(a, b) return a.name:lower() < b.name:lower() end)
+			return files
+		end
+
+		local SNIPS = {
+			{ "loadstring(http)", 'loadstring(game:HttpGet("$"))()' },
+			{ "Connect function", 'game.Players.PlayerAdded:Connect(function(plr)\n    $\nend)' },
+			{ "task.spawn", 'task.spawn(function()\n    $\nend)' },
+			{ "while true", 'while true do\n    $\n    task.wait()\nend' },
+			{ "for in pairs", 'for i, v in pairs($) do\n    \nend' },
+			{ "for in ipairs", 'for i, v in ipairs($) do\n    \nend' },
+			{ "pcall", 'local ok, err = pcall(function()\n    $\nend)' },
+			{ "GetService", 'local svc = game:GetService("$")' },
+			{ "RenderStepped", 'game:GetService("RunService").RenderStepped:Connect(function(dt)\n    $\nend)' },
+			{ "InputBegan", 'game:GetService("UserInputService").InputBegan:Connect(function(input, gp)\n    if gp then return end\n    $\nend)' },
+			{ "Touched", '$.Touched:Connect(function(hit)\n    \nend)' },
+			{ "Teleport to", 'game.Players.LocalPlayer.Character:PivotTo(CFrame.new($))' },
+		}
+		local function insertSnippet(s)
+			local at = s:find("$", 1, true)
+			local text = s:gsub("%$", "", 1)
+			local cur = math.clamp(lastCursor, 1, #box.Text + 1)
+			local body = box.Text
+			setText(body:sub(1, cur - 1) .. text .. body:sub(cur), cur + (at and at - 1 or #text))
+			box:CaptureFocus()
+		end
+
+		local function openFile(p, label)
+			if type(readfile) ~= "function" then return Status("This executor can't read files", false) end
+			local ok, data = pcall(readfile, p)
+			if not ok or type(data) ~= "string" then return Status("Could not read " .. label, false) end
+			data = data:gsub("\r", "")
+			if tabs[cur].text:match("^%s*$") and box.Text:match("^%s*$") then
+				tabs[cur].name, tabs[cur].path = label, p
+				setText(data, 1)
+				renderTabs()
+			else
+				addTab(label, data, p)
+			end
+			Status("Opened " .. p)
+		end
+
+		fillPanel = function()
+			for _, c in ipairs(panel:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+			if page == "exec" or page == "files" then
+				local files = collect(page == "exec" and { Ed.DIR } or { Ed.DIR, "." })
+				if #files == 0 then
+					note(page == "exec" and "No saved scripts yet. Save File writes them to Zenith/Scripts." or "No .txt, .lua or .luau files found in the workspace folder.", 1)
+				end
+				for i, f in ipairs(files) do
+					item(f.name, i, function()
+						if selPath == f.path then openFile(f.path, f.name) else selPath, selName = f.path, f.name; fillPanel() end
+					end, selPath == f.path)
+				end
+			elseif page == "snip" then
+				for i, s in ipairs(SNIPS) do item(s[1], i, function() insertSnippet(s[2]) end) end
+			else
+				local order = 0
+				local function toggle(name)
+					order += 1
+					item(name .. ": " .. (V[name] and "On" or "Off"), order, function() V[name] = not V[name]; if m._restyle then m._restyle(name) end; fillPanel() end)
+				end
+				toggle("Syntax Colors"); toggle("Auto Pairs"); toggle("Autocomplete")
+				order += 1
+				item("Text size: " .. V["Text Size"] .. "  (click to grow)", order, function()
+					V["Text Size"] = V["Text Size"] >= 24 and 10 or V["Text Size"] + 1
+					if m._restyle then m._restyle("Text Size") end
+					fillPanel()
+				end)
+			end
+		end
+
+		-- sidebar buttons, drawn from shapes so no images are needed
+		local TITLES = { exec = "Execution", files = "Files", snip = "Snippets", set = "Settings" }
+		local sideBtns = {}
+		local function setPage(p)
+			page = p
+			title.Text = TITLES[p]
+			for k, b in pairs(sideBtns) do b.BackgroundColor3 = (k == p) and K.main or K.side end
+			fillPanel()
+		end
+		local function sideBtn(key, idx, draw)
+			local b = New("TextButton", { Position = UDim2.fromOffset(0, (idx - 1) * 58), Size = UDim2.new(1, 0, 0, 57), BackgroundColor3 = K.side, BorderSizePixel = 0, AutoButtonColor = false, Text = "" }, side)
+			New("Frame", { Position = UDim2.new(0, 0, 1, -1), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = K.line, BorderSizePixel = 0 }, b)
+			local c = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(28, 28), BackgroundTransparency = 1 }, b)
+			draw(c)
+			b.MouseButton1Click:Connect(function() setPage(key) end)
+			sideBtns[key] = b
+		end
+		local IC = rgb(215, 215, 220)
+		local function stroked(parent, size, pos, rot)
+			local f = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = pos, Size = size, BackgroundTransparency = 1, Rotation = rot or 0 }, parent)
+			New("UIStroke", { Color = IC, Thickness = 2 }, f)
+			return f
+		end
+		local function bar(parent, pos, size)
+			return New("Frame", { Position = pos, Size = size, BackgroundColor3 = IC, BorderSizePixel = 0 }, parent)
+		end
+		sideBtn("exec", 1, function(c)
+			stroked(c, UDim2.fromOffset(17, 17), UDim2.fromScale(0.45, 0.55), 45)
+			bar(c, UDim2.fromOffset(12, 13), UDim2.fromOffset(15, 2)).Rotation = -45
+		end)
+		sideBtn("files", 2, function(c)
+			stroked(c, UDim2.fromOffset(28, 20), UDim2.fromScale(0.5, 0.58))
+			bar(c, UDim2.fromOffset(0, 1), UDim2.fromOffset(12, 3))
+		end)
+		sideBtn("snip", 3, function(c)
+			New("TextLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "</>", Font = FONT_B, TextSize = 22, TextColor3 = IC }, c)
+		end)
+		sideBtn("set", 4, function(c)
+			for k = 0, 2 do
+				bar(c, UDim2.fromOffset(0, 4 + k * 9), UDim2.fromOffset(28, 2))
+				bar(c, UDim2.fromOffset(4 + ((k * 11) % 17), 1 + k * 9), UDim2.fromOffset(4, 8))
+			end
 		end)
 
 		Hook(m, UIS.InputBegan, function(i)
@@ -4175,104 +4425,52 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			end
 		end)
 
-		-- ---- buttons ---------------------------------------------------------------------------------------------
-		function m._run()
-			local src = box.Text
-			if src:match("^%s*$") then return Status("Nothing to run", false) end
-			if type(loadstring) ~= "function" then
-				Status("This executor has no loadstring", false)
-				return ui.Notify("This executor has no loadstring, so scripts can't be run here", false)
-			end
-			local fn, err = loadstring(src)
-			if not fn then
-				Status("Error: " .. tostring(err), false)
-				return ui.Notify("Script error: " .. tostring(err), false)
-			end
-			Status("Running...")
-			task.spawn(function()
-				local t0 = os.clock()
-				local ok, e = pcall(fn)
-				if ok then Status(("Finished in %.1f ms"):format((os.clock() - t0) * 1000))
-				else
-					Status("Runtime error: " .. tostring(e), false)
-					warn("[Zenith Executor] " .. tostring(e))
-				end
-			end)
+		-- ---- bottom buttons --------------------------------------------------------------------------------------
+		local function bbtn(text, x, w, cb)
+			local b = New("TextButton", { Position = UDim2.fromOffset(x, BOTY), Size = UDim2.fromOffset(w, 34), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = text, Font = FONT, TextSize = 13, TextColor3 = WHITE }, win)
+			New("UIStroke", { Color = K.line, Thickness = 1 }, b)
+			b.MouseEnter:Connect(function() b.BackgroundColor3 = K.btnHi end)
+			b.MouseLeave:Connect(function() b.BackgroundColor3 = K.btn end)
+			b.MouseButton1Click:Connect(cb)
+			return b
 		end
-
-		local pending = nil
-		local function loadText(text, label)
-			text = tostring(text):gsub("\r", "")
-			setText(text, 1)
-			scroll.CanvasPosition = Vector2.zero
-			Status("Loaded " .. label)
-		end
-		local function doSave()
+		local BW, GAP = 86, 8
+		local function bx(i) return LEFT + (i - 1) * (BW + GAP) end
+		bbtn("Execute", bx(1), BW, function() m._run() end)
+		bbtn("Clear", bx(2), BW, function() setText("", 1); Status("Cleared"); box:CaptureFocus() end)
+		bbtn("Open File", bx(3), BW, function()
+			if selPath then openFile(selPath, selName) else Status("Click a script in the list first", false) end
+		end)
+		bbtn("Execute File", bx(4), BW + 6, function()
+			if not selPath then return Status("Click a script in the list first", false) end
+			if type(readfile) ~= "function" then return Status("This executor can't read files", false) end
+			local ok, data = pcall(readfile, selPath)
+			if ok and type(data) == "string" then runSource(data, selName) else Status("Could not read " .. selName, false) end
+		end)
+		bbtn("Save File", bx(5) + 6, BW, function()
 			if type(writefile) ~= "function" or type(isfolder) ~= "function" or type(makefolder) ~= "function" then
 				return Status("This executor can't write files", false)
 			end
-			local path = Ed.Clean(pathBox.Text)
+			local t = tabs[cur]
+			-- writes straight to Zenith/Scripts/<tab name>.lua, or back to the file the tab came from
+			local path = t.path or Ed.Clean(t.name)
 			local ok, err = pcall(function() Ed.EnsureDirs(path) writefile(path, box.Text) end)
 			if ok then
-				pathBox.Text, m._path = path, path
-				Status("Saved " .. path)
-				ui.Notify("Saved " .. path)
+				t.path, t.text = path, box.Text
+				Status("Saved to " .. path)
+				if page == "exec" or page == "files" then fillPanel() end
 			else
 				Status("Save failed: " .. tostring(err), false)
 			end
-		end
-		local function doLoad()
-			if type(readfile) ~= "function" then return Status("This executor can't read files", false) end
-			local p = tostring(pathBox.Text or ""):gsub("\\", "/"):gsub("^%s+", ""):gsub("%s+$", "")
-			if p == "" then
-				local names = {}
-				pcall(function()
-					for _, f in ipairs(listfiles(Ed.DIR)) do
-						local nm = tostring(f):match("([^/\\]+)$")
-						local e = (nm and nm:match("%.(%w+)$") or ""):lower()
-						if e == "txt" or e == "lua" or e == "luau" then names[#names + 1] = nm end
-					end
-				end)
-				return Status(#names > 0 and ("Type one of: " .. table.concat(names, ", ")) or ("Type a path to a .txt, .lua or .luau file"), #names > 0)
-			end
-			local tries = { p, Ed.DIR .. "/" .. p }
-			for _, ext in ipairs({ ".lua", ".luau", ".txt" }) do
-				tries[#tries + 1] = p .. ext
-				tries[#tries + 1] = Ed.DIR .. "/" .. p .. ext
-			end
-			for _, t in ipairs(tries) do
-				local e = (t:match("%.(%w+)$") or ""):lower()
-				if e == "txt" or e == "lua" or e == "luau" then
-					local ok, data = pcall(readfile, t)
-					if ok and type(data) == "string" then
-						pathBox.Text, m._path = t, t
-						return loadText(data, t)
-					end
-				end
-			end
-			Status("No .txt, .lua or .luau file found for '" .. p .. "'", false)
-		end
-		pathBox.FocusLost:Connect(function(enter)
-			local what = pending
-			pending = nil
-			pathBox.PlaceholderText = "Press Save or Load, then type a path"
-			if what and enter then
-				if what == "save" then doSave() else doLoad() end
-			elseif what then
-				Status("Cancelled")
+		end)
+		bbtn("Copy Script", PANX, PANW, function()
+			if type(setclipboard) == "function" then
+				setclipboard(box.Text)
+				Status("Copied the script to your clipboard")
+			else
+				Status("This executor has no setclipboard", false)
 			end
 		end)
-		local function ask(what)
-			pending = what
-			pathBox.PlaceholderText = what == "save" and "Save as... (like myscript.lua), then press Enter" or "Open which file? (.txt .lua .luau), then press Enter"
-			Status(what == "save" and "Type where to save it, then press Enter" or "Type the file to open, then press Enter (empty lists your saved scripts)")
-			pathBox:CaptureFocus()
-		end
-
-		btn("Run", 8, 56, function() m._run() end, true)
-		btn("Clear", 70, 56, function() setText("", 1); Status("Cleared"); box:CaptureFocus() end)
-		btn("Save", 132, 56, function() ask("save") end)
-		btn("Load", 194, 56, function() ask("load") end)
 
 		function m._restyle(name)
 			local ts = V["Text Size"]
@@ -4284,16 +4482,14 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 
 		measure()
 		box.TextSize, hl.TextSize, gutLbl.TextSize = V["Text Size"], V["Text Size"], V["Text Size"]
-		local startText = m._text
-		if startText == nil then
-			startText = "-- Zenith Executor\n-- Ctrl+Enter runs the script\n\nprint(\"Hello from Zenith\")\n"
-		end
-		setText(startText, #startText + 1)
+		renderTabs()
+		setText(tabs[cur].text, #tabs[cur].text + 1)
+		setPage("exec")
 		setOpen(true)
-		m._getText = function() return box.Text end
+		m._getText = function() tabs[cur].text = box.Text end
 	end,
 	OnDisable = function(m)
-		if m._getText then m._text = m._getText() end
+		if m._getText then m._getText() end
 		m._getText, m._run, m._restyle = nil, nil, nil
 		if m._win then m._win:Destroy() m._win = nil end
 		if m._tab then m._tab:Destroy() m._tab = nil end
