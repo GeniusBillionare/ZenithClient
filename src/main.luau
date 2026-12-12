@@ -3132,7 +3132,7 @@ end
 
 Module{ Name = "ChatCommands", Category = "Utility", Desc = "Control the client from chat. Type ;fly to turn Fly on and ;unfly to turn it off. Every module works this way, plus extras like ;goto, ;view, ;ws, ;set and ;cmds. Start a message with /e to keep the command out of chat (/e ;fly).",
 	Settings = {
-		{ Name = "Prefix", Type = "Text", Placeholder = ";", Default = ";", Desc = "What a command starts with. Also changeable from chat with the prefix command." },
+		Mode("Prefix", { ";", "!", ".", ":", "-", "$", "?", ",", "'" }, ";", "What a command starts with. Click to cycle. Any other symbol works through the prefix command, like ;prefix #."),
 	},
 	OnEnable = function(m)
 		local lastText, lastAt = "", 0
@@ -3173,63 +3173,34 @@ Module{ Name = "ChatCommands", Category = "Utility", Desc = "Control the client 
 
 
 ----------------------------------------------------------------------
--- Zenith Executor: a small code editor window. Line numbers, Luau syntax colors, auto-closing brackets and quotes,
--- auto "end", autocomplete, Run / Clear / Save / Load. A tab on the left edge of the screen opens and closes it.
+-- Zenith Executor: a small code editor window. Line numbers, Studio-style Luau colors, auto-closing brackets and quotes,
+-- auto "end", autocomplete that reads the live game (workspace.Lobby. lists the real parts), Run / Clear / Save / Load.
+-- A tab on the left edge of the screen opens and closes it.
 ----------------------------------------------------------------------
 ui.Ed = {}
 do
 	local Ed = ui.Ed
-	local TextService = game:GetService("TextService")
 	local DIR = "Zenith/Scripts"
-
-	Ed.Control, Ed.Decl, Ed.Const, Ed.Funcs, Ed.Objs, Ed.Words = {}, {}, {}, {}, {}, {}
 	local function list(tbl, s) for w in s:gmatch("%S+") do tbl[w] = true end end
+	Ed.Control, Ed.Decl, Ed.Const, Ed.Funcs, Ed.Objs = {}, {}, {}, {}, {}
 	list(Ed.Control, "if then else elseif end for while do repeat until return break continue in")
 	list(Ed.Decl, "local function and or not")
-	list(Ed.Const, "true false nil self")
+	list(Ed.Const, "true false nil")
 	list(Ed.Funcs, "print warn error assert pcall xpcall select pairs ipairs next tostring tonumber type typeof setmetatable getmetatable rawget rawset rawequal rawlen unpack require loadstring spawn delay wait tick time newproxy getfenv setfenv")
 	list(Ed.Objs, "game workspace script Instance Vector3 Vector2 CFrame Color3 UDim2 UDim Enum Random TweenInfo Ray Rect Region3 BrickColor NumberRange NumberSequence ColorSequence RaycastParams OverlapParams table string math os coroutine bit32 utf8 buffer debug task shared _G _VERSION")
 
-	-- what autocomplete offers: global names, and members after a dot or colon
-	Ed.Globals = {}
-	for _, t in ipairs({ Ed.Control, Ed.Decl, Ed.Const, Ed.Funcs, Ed.Objs }) do
-		for w in pairs(t) do Ed.Globals[#Ed.Globals + 1] = w end
-	end
-	for _, w in ipairs({ "function", "typeof", "export", "type" }) do Ed.Globals[#Ed.Globals + 1] = w end
-	table.sort(Ed.Globals)
-	Ed.Members = {
-		table = "insert remove find sort concat unpack clear clone create freeze isfrozen move pack getn",
-		string = "format sub gsub gmatch match find len lower upper rep reverse byte char split",
-		math = "floor ceil round abs sqrt sin cos tan asin acos atan atan2 clamp min max random randomseed huge pi sign noise log exp deg rad fmod modf",
-		task = "wait spawn delay defer cancel desynchronize synchronize",
-		os = "time clock date difftime",
-		coroutine = "create resume yield wrap status running isyieldable close",
-		Instance = "new",
-		Vector3 = "new zero one xAxis yAxis zAxis FromNormalId",
-		Vector2 = "new zero one xAxis yAxis",
-		CFrame = "new Angles lookAt fromEulerAnglesXYZ fromEulerAnglesYXZ fromAxisAngle fromMatrix identity",
-		Color3 = "new fromRGB fromHSV fromHex",
-		UDim2 = "new fromOffset fromScale",
-		UDim = "new",
-		Enum = "KeyCode Material PartType EasingStyle EasingDirection HumanoidStateType UserInputType RaycastFilterType",
-		TweenInfo = "new",
-		BrickColor = "new random Red Blue Green White Black",
-		game = "GetService FindFirstChild WaitForChild Players Workspace Lighting ReplicatedStorage PlaceId JobId HttpGet",
-		workspace = "CurrentCamera Gravity FindFirstChild GetChildren Raycast Terrain",
-	}
-	Ed.Methods = "GetService FindFirstChild FindFirstChildOfClass FindFirstChildWhichIsA FindFirstAncestor WaitForChild GetChildren GetDescendants Destroy Clone IsA IsDescendantOf ClearAllChildren SetAttribute GetAttribute Connect Once Wait Disconnect Fire FireServer InvokeServer Move MoveTo ChangeState GetState LoadAnimation Play Stop Kick GetPlayers GetMouse GetFullName GetPropertyChangedSignal IsKeyDown PointToObjectSpace ToWorldSpace ToObjectSpace Lerp Magnitude Unit Dot Cross"
-	Ed.Props = "Parent Name Position CFrame Size Color Transparency Anchored CanCollide Material Text Visible Value Health WalkSpeed JumpPower Character Humanoid HumanoidRootPart LocalPlayer UserId DisplayName Team"
+	-- Roblox Studio's dark theme colors
+	Ed.COL = { Text = "CCCCCC", Comment = "666666", Str = "ADF195", Num = "FFC600", Kw = "F86D7C", Builtin = "84D6F7", Func = "FDFBAC", Prop = "61A1F1", Const = "FFC600" }
 
 	local Pairs = { ["("] = ")", ["["] = "]", ["{"] = "}", ['"'] = '"', ["'"] = "'" }
 	local Closers = { [")"] = true, ["]"] = true, ["}"] = true, ['"'] = true, ["'"] = true }
+	Ed.Pairs, Ed.Closers = Pairs, Closers
 	local EscMap = { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;", ['"'] = "&quot;", ["'"] = "&apos;" }
 	local function Esc(s) return (s:gsub("[&<>\"']", EscMap)) end
-
-	-- colors (VS Code dark)
-	local COL = { Comment = "6A9955", Str = "CE9178", Num = "B5CEA8", Ctrl = "C586C0", Decl = "569CD6", Func = "DCDCAA", Obj = "4EC9B0", Prop = "9CDCFE" }
 	local function Span(buf, col, s) buf[#buf + 1] = '<font color="#' .. col .. '">' .. Esc(s) .. "</font>" end
 
 	function Ed.Highlight(src)
+		local COL = Ed.COL
 		local buf, i, n = {}, 1, #src
 		local prevWord, prevSym = "", ""
 		while i <= n do
@@ -3266,16 +3237,13 @@ do
 				Span(buf, COL.Num, num); i += #num; prevSym = ""
 			elseif c:match("[%a_]") then
 				local w = src:match("^[%a_][%w_]*", i)
-				local nextc = src:match("^[ \t]*(.)", i + #w)
 				local col
 				if prevSym == "." or prevSym == ":" then
-					col = (nextc == "(") and COL.Func or COL.Prop
-				elseif Ed.Control[w] then col = COL.Ctrl
-				elseif Ed.Decl[w] or Ed.Const[w] then col = COL.Decl
+					col = Ed.Objs[prevWord] and COL.Builtin or COL.Prop
+				elseif Ed.Control[w] or Ed.Decl[w] or w == "self" then col = COL.Kw
+				elseif Ed.Const[w] then col = COL.Const
 				elseif prevWord == "function" then col = COL.Func
-				elseif Ed.Funcs[w] then col = COL.Func
-				elseif Ed.Objs[w] then col = COL.Obj
-				elseif nextc == "(" then col = COL.Func end
+				elseif Ed.Funcs[w] or Ed.Objs[w] then col = COL.Builtin end
 				if col then Span(buf, col, w) else buf[#buf + 1] = w end
 				prevWord, prevSym = w, ""
 				i += #w
@@ -3294,7 +3262,7 @@ do
 		return table.concat(buf)
 	end
 
-	-- how many blocks (function, if, do, repeat) in the text are still waiting for their end
+	-- code with strings and comments blanked out, for counting and scanning
 	local function Strip(s)
 		s = s:gsub("%-%-%[(=*)%[.-%]%1%]", " ")
 		s = s:gsub("%[(=*)%[.-%]%1%]", '""')
@@ -3303,6 +3271,8 @@ do
 		s = s:gsub("'[^'\n]*'", "''")
 		return s
 	end
+	Ed.Strip = Strip
+	-- how many blocks (function, if, do, repeat) in the text are still waiting for their end
 	function Ed.Unclosed(src)
 		src = Strip(src)
 		local n = 0
@@ -3322,40 +3292,515 @@ do
 		return nil
 	end
 
+	----------------------------------------------------------------------------------------------------------------
+	-- autocomplete knowledge. Names of children come from the live game; what an object CAN have (properties,
+	-- methods, events) comes from this table, because Luau can't list those at runtime
+	----------------------------------------------------------------------------------------------------------------
+	Ed.DB = {}
+	local function C(name, super, P, M, E) Ed.DB[name] = { super = super, P = P or "", M = M or "", E = E or "" } end
+	local TP = "Text TextColor3 TextSize Font FontFace TextScaled TextWrapped RichText TextXAlignment TextYAlignment TextTransparency TextStrokeColor3 TextStrokeTransparency TextBounds TextFits LineHeight MaxVisibleGraphemes TextTruncate ContentText"
+	local IP = "Image ImageColor3 ImageTransparency ScaleType ImageRectOffset ImageRectSize ResampleMode TileSize SliceCenter"
+	C("Instance", nil, "Name Parent ClassName Archivable",
+		"Clone Destroy ClearAllChildren FindFirstChild FindFirstChildOfClass FindFirstChildWhichIsA FindFirstAncestor FindFirstAncestorOfClass FindFirstAncestorWhichIsA GetChildren GetDescendants GetFullName GetAttribute GetAttributes SetAttribute GetAttributeChangedSignal GetPropertyChangedSignal IsA IsAncestorOf IsDescendantOf WaitForChild",
+		"Changed ChildAdded ChildRemoved DescendantAdded DescendantRemoving AncestryChanged AttributeChanged Destroying")
+	C("DataModel", "Instance", "PlaceId GameId JobId CreatorId CreatorType PlaceVersion", "GetService FindService IsLoaded BindToClose GetObjects", "Loaded Close")
+	C("PVInstance", "Instance", nil, "GetPivot PivotTo")
+	C("Model", "PVInstance", "PrimaryPart WorldPivot LevelOfDetail ModelStreamingMode", "GetBoundingBox GetExtentsSize MoveTo TranslateBy SetPrimaryPartCFrame BreakJoints MakeJoints ScaleTo GetScale")
+	C("BasePart", "PVInstance", "Position CFrame Size Orientation Rotation Anchored CanCollide CanTouch CanQuery Massless Transparency Color Material Reflectance BrickColor Locked CastShadow AssemblyLinearVelocity AssemblyAngularVelocity AssemblyMass AssemblyRootPart Velocity RotVelocity Mass CustomPhysicalProperties CollisionGroup PivotOffset",
+		"GetMass GetTouchingParts GetConnectedParts GetNetworkOwner SetNetworkOwner CanSetNetworkOwnership ApplyImpulse ApplyAngularImpulse ApplyImpulseAtPosition GetRootPart BreakJoints GetJoints IsGrounded Resize SubtractAsync UnionAsync IntersectAsync GetVelocityAtPosition",
+		"Touched TouchEnded")
+	C("Part", "BasePart", "Shape")
+	C("MeshPart", "BasePart", "MeshId TextureID")
+	C("Seat", "BasePart", "Occupant Disabled")
+	C("VehicleSeat", "BasePart", "Occupant Disabled Throttle Steer MaxSpeed Torque TurnSpeed")
+	C("Humanoid", "Instance", "Health MaxHealth WalkSpeed JumpPower JumpHeight UseJumpPower HipHeight Sit Jump PlatformStand AutoRotate MoveDirection FloorMaterial RigType DisplayName DisplayDistanceType RootPart SeatPart WalkToPoint WalkToPart",
+		"TakeDamage ChangeState GetState SetStateEnabled GetStateEnabled MoveTo Move EquipTool UnequipTools AddAccessory GetAccessories LoadAnimation ApplyDescription GetPlayingAnimationTracks BuildRigFromAttachments RemoveAccessories",
+		"Died HealthChanged Jumping Running Seated StateChanged FreeFalling Climbing Swimming MoveToFinished Touched")
+	C("Player", "Instance", "Name DisplayName UserId Character Team TeamColor Neutral AccountAge CameraMode CharacterAppearanceId FollowUserId MembershipType",
+		"GetMouse LoadCharacter Kick GetRankInGroup GetRoleInGroup IsInGroup IsFriendsWith Move RequestStreamAroundAsync DistanceFromCharacter ClearCharacterAppearance",
+		"CharacterAdded CharacterRemoving CharacterAppearanceLoaded Chatted Idled")
+	C("Players", "Instance", "LocalPlayer MaxPlayers RespawnTime CharacterAutoLoads PreferredPlayers",
+		"GetPlayers GetPlayerFromCharacter GetPlayerByUserId GetUserIdFromNameAsync GetNameFromUserIdAsync GetHumanoidDescriptionFromUserId GetCharacterAppearanceInfoAsync",
+		"PlayerAdded PlayerRemoving PlayerMembershipChanged")
+	C("Workspace", "Model", "CurrentCamera Gravity FallenPartsDestroyHeight Terrain StreamingEnabled DistributedGameTime AllowThirdPartySales Retargeting",
+		"Raycast Spherecast Blockcast GetPartBoundsInBox GetPartBoundsInRadius GetPartsInPart ArePartsTouchingOthers BulkMoveTo GetServerTimeNow")
+	C("Camera", "Instance", "CFrame Focus CameraSubject CameraType FieldOfView ViewportSize NearPlaneZ DiagonalFieldOfView HeadLocked",
+		"WorldToScreenPoint WorldToViewportPoint ViewportPointToRay ScreenPointToRay GetPartsObscuringTarget GetRenderCFrame Interpolate", "InterpolationFinished")
+	C("Tool", "Instance", "Handle Grip GripPos GripForward GripRight GripUp CanBeDropped RequiresHandle Enabled ToolTip ManualActivationOnly", "Activate Deactivate", "Activated Deactivated Equipped Unequipped")
+	C("Accessory", "Instance", "AccessoryType AttachmentPoint Handle")
+	C("Sound", "Instance", "SoundId Volume Playing Looped TimePosition TimeLength PlaybackSpeed IsPlaying IsLoaded RollOffMaxDistance RollOffMinDistance SoundGroup", "Play Stop Pause Resume", "Played Ended Paused Stopped Loaded Resumed DidLoop")
+	C("Animator", "Instance", nil, "LoadAnimation GetPlayingAnimationTracks", "AnimationPlayed")
+	C("AnimationTrack", "Instance", "IsPlaying Length Speed TimePosition Looped Priority WeightCurrent WeightTarget Animation", "Play Stop AdjustSpeed AdjustWeight GetMarkerReachedSignal GetTimeOfKeyframe", "Stopped Ended KeyframeReached DidLoop")
+	C("Animation", "Instance", "AnimationId")
+	C("ValueBase", "Instance", "Value")
+	C("RemoteEvent", "Instance", nil, "FireServer FireClient FireAllClients", "OnServerEvent OnClientEvent")
+	C("RemoteFunction", "Instance", "OnClientInvoke OnServerInvoke", "InvokeServer InvokeClient")
+	C("BindableEvent", "Instance", nil, "Fire", "Event")
+	C("BindableFunction", "Instance", "OnInvoke", "Invoke")
+	C("Lighting", "Instance", "Brightness ClockTime TimeOfDay Ambient OutdoorAmbient FogColor FogEnd FogStart GlobalShadows Technology ExposureCompensation ColorShift_Top ColorShift_Bottom GeographicLatitude", "GetMinutesAfterMidnight SetMinutesAfterMidnight GetMoonDirection GetSunDirection")
+	C("ProximityPrompt", "Instance", "ActionText ObjectText HoldDuration MaxActivationDistance KeyboardKeyCode GamepadKeyCode Enabled RequiresLineOfSight ClickablePrompt Exclusivity", "InputHoldBegin InputHoldEnd", "Triggered TriggerEnded PromptShown PromptHidden PromptButtonHoldBegan PromptButtonHoldEnded")
+	C("ClickDetector", "Instance", "MaxActivationDistance CursorIcon", nil, "MouseClick MouseHoverEnter MouseHoverLeave RightMouseClick")
+	C("Attachment", "Instance", "Position CFrame WorldPosition WorldCFrame Axis SecondaryAxis Orientation WorldOrientation Visible")
+	C("JointInstance", "Instance", "Part0 Part1 C0 C1 Enabled")
+	C("Weld", "JointInstance")
+	C("Motor6D", "JointInstance", "Transform CurrentAngle DesiredAngle MaxVelocity")
+	C("WeldConstraint", "Instance", "Part0 Part1 Enabled")
+	C("Highlight", "Instance", "FillColor OutlineColor FillTransparency OutlineTransparency DepthMode Adornee Enabled")
+	C("Light", "Instance", "Brightness Color Range Enabled Shadows")
+	C("ParticleEmitter", "Instance", "Rate Lifetime Speed Color Enabled Texture Size Transparency Rotation RotSpeed SpreadAngle Acceleration LightEmission", "Emit Clear")
+	C("Decal", "Instance", "Texture Color3 Transparency Face")
+	C("BillboardGui", "Instance", "Adornee Size StudsOffset AlwaysOnTop MaxDistance Enabled LightInfluence ExtentsOffset")
+	C("LayerCollector", "Instance", "Enabled ResetOnSpawn DisplayOrder ZIndexBehavior")
+	C("ScreenGui", "LayerCollector", "IgnoreGuiInset ScreenInsets")
+	C("GuiObject", "Instance", "Position Size AnchorPoint BackgroundColor3 BackgroundTransparency BorderSizePixel BorderColor3 Visible ZIndex LayoutOrder Rotation ClipsDescendants Active AbsolutePosition AbsoluteSize AbsoluteRotation AutomaticSize SizeConstraint Selectable",
+		"TweenPosition TweenSize TweenSizeAndPosition",
+		"MouseEnter MouseLeave MouseMoved MouseWheelForward MouseWheelBackward InputBegan InputEnded InputChanged TouchTap TouchLongPress TouchPan TouchPinch TouchSwipe SelectionGained SelectionLost")
+	C("GuiButton", "GuiObject", "AutoButtonColor Modal Style", nil, "MouseButton1Click MouseButton1Down MouseButton1Up MouseButton2Click MouseButton2Down MouseButton2Up Activated")
+	C("TextLabel", "GuiObject", TP)
+	C("TextButton", "GuiButton", TP)
+	C("TextBox", "GuiObject", TP .. " PlaceholderText PlaceholderColor3 ClearTextOnFocus MultiLine CursorPosition SelectionStart ShowNativeInput TextEditable", "CaptureFocus ReleaseFocus IsFocused", "FocusLost Focused ReturnPressedFromOnScreenKeyboard")
+	C("ImageLabel", "GuiObject", IP)
+	C("ImageButton", "GuiButton", IP .. " HoverImage PressedImage")
+	C("ScrollingFrame", "GuiObject", "CanvasSize CanvasPosition ScrollBarThickness ScrollingDirection AutomaticCanvasSize ScrollBarImageColor3 ScrollBarImageTransparency ElasticBehavior VerticalScrollBarPosition ScrollingEnabled")
+	C("UICorner", "Instance", "CornerRadius")
+	C("UIStroke", "Instance", "Color Thickness Transparency ApplyStrokeMode LineJoinMode Enabled")
+	C("UIListLayout", "Instance", "Padding FillDirection HorizontalAlignment VerticalAlignment SortOrder AbsoluteContentSize Wraps")
+	C("UIGridLayout", "Instance", "CellSize CellPadding FillDirection HorizontalAlignment VerticalAlignment SortOrder AbsoluteContentSize")
+	C("UIPadding", "Instance", "PaddingTop PaddingBottom PaddingLeft PaddingRight")
+	C("UIGradient", "Instance", "Color Rotation Transparency Offset Enabled")
+	C("UIScale", "Instance", "Scale")
+	C("Tween", "Instance", "PlaybackState Instance TweenInfo", "Play Pause Cancel", "Completed")
+	C("Mouse", "Instance", "Hit Target X Y UnitRay Origin ViewSizeX ViewSizeY TargetFilter Icon", nil, "Button1Down Button1Up Button2Down Button2Up Move Idle WheelForward WheelBackward KeyDown KeyUp")
+	C("InputObject", "Instance", "KeyCode UserInputType UserInputState Position Delta", "IsModifierKeyDown")
+	C("UserInputService", "Instance", "MouseBehavior MouseEnabled KeyboardEnabled TouchEnabled GamepadEnabled MouseDeltaSensitivity MouseIconEnabled ModalEnabled",
+		"IsKeyDown IsMouseButtonPressed GetMouseLocation GetMouseDelta GetKeysPressed GetFocusedTextBox GetLastInputType GetGamepadState GetConnectedGamepads GetStringForKeyCode",
+		"InputBegan InputEnded InputChanged JumpRequest TextBoxFocused TextBoxFocusReleased WindowFocused WindowFocusReleased LastInputTypeChanged TouchTap TouchStarted TouchEnded TouchMoved")
+	C("RunService", "Instance", nil, "IsClient IsServer IsStudio IsRunning BindToRenderStep UnbindFromRenderStep", "Heartbeat RenderStepped Stepped PreRender PostSimulation PreSimulation PreAnimation")
+	C("TweenService", "Instance", nil, "Create GetValue")
+	C("HttpService", "Instance", "HttpEnabled", "JSONEncode JSONDecode GenerateGUID UrlEncode RequestAsync GetAsync PostAsync")
+	C("TeleportService", "Instance", nil, "Teleport TeleportAsync TeleportToPlaceInstance TeleportToSpawnByName GetLocalPlayerTeleportData", "TeleportInitFailed LocalPlayerArrivedFromTeleport")
+	C("ContextActionService", "Instance", nil, "BindAction UnbindAction BindActionAtPriority UnbindAllActions GetAllBoundActionInfo")
+	C("CollectionService", "Instance", nil, "GetTagged AddTag RemoveTag HasTag GetTags GetInstanceAddedSignal GetInstanceRemovedSignal")
+	C("MarketplaceService", "Instance", nil, "PromptPurchase PromptGamePassPurchase UserOwnsGamePassAsync GetProductInfo PromptProductPurchase", "PromptPurchaseFinished")
+	C("StarterGui", "Instance", "ShowDevelopmentGui", "SetCore SetCoreGuiEnabled GetCore GetCoreGuiEnabled")
+	C("Debris", "Instance", "MaxItems", "AddItem")
+	C("SoundService", "Instance", "AmbientReverb DistanceFactor DopplerScale RolloffScale RespectFilteringEnabled", "PlayLocalSound")
+	C("Teams", "Instance", nil, "GetTeams")
+	C("Team", "Instance", "TeamColor AutoAssignable", "GetPlayers", "PlayerAdded PlayerRemoved")
+	C("TextChatService", "Instance", "ChatVersion", nil, "SendingMessage MessageReceived OnIncomingMessage")
+	C("Terrain", "BasePart", "WaterColor WaterReflectance WaterTransparency WaterWaveSize WaterWaveSpeed", "FillBall FillBlock FillCylinder FillWedge Clear ReadVoxels WriteVoxels")
+	C("Folder", "Instance")
+	for _, v in ipairs({ "StringValue", "IntValue", "NumberValue", "BoolValue", "ObjectValue", "CFrameValue", "Vector3Value", "Color3Value", "BrickColorValue" }) do C(v, "ValueBase") end
+	Ed.DB.ValueBase.E = "Changed"
+
+	-- types of the things properties and methods hand back, for stand-in objects we can't read live
+	Ed.PropTypes = { Parent = "Instance", Character = "Model", LocalPlayer = "Player", PrimaryPart = "BasePart", CurrentCamera = "Camera", Humanoid = "Humanoid", Handle = "BasePart" }
+	Ed.Returns = { GetMouse = "Mouse", Connect = "RBXScriptConnection", Once = "RBXScriptConnection", LoadAnimation = "AnimationTrack", Create = "Tween", Raycast = "RaycastResult", GetPivot = "CFrame", GetService = nil }
+	-- what the first argument of an event's callback is
+	Ed.EvArgs = { Touched = "BasePart", TouchEnded = "BasePart", PlayerAdded = "Player", PlayerRemoving = "Player", InputBegan = "InputObject", InputEnded = "InputObject", InputChanged = "InputObject", CharacterAdded = "Model", CharacterRemoving = "Model", ChildAdded = "Instance", ChildRemoved = "Instance", DescendantAdded = "Instance", DescendantRemoving = "Instance", Triggered = "Player", MouseClick = "Player" }
+
+	-- value types (what typeof() says): properties then methods
+	Ed.Val = {
+		Vector3 = { P = "X Y Z Magnitude Unit", M = "Dot Cross Lerp Angle Max Min Abs Ceil Floor Sign FuzzyEq" },
+		Vector2 = { P = "X Y Magnitude Unit", M = "Dot Cross Lerp Max Min Abs Ceil Floor Sign FuzzyEq Angle" },
+		CFrame = { P = "Position X Y Z LookVector RightVector UpVector Rotation XVector YVector ZVector", M = "Inverse Lerp ToWorldSpace ToObjectSpace PointToWorldSpace PointToObjectSpace VectorToWorldSpace VectorToObjectSpace ToEulerAnglesXYZ ToEulerAnglesYXZ ToOrientation GetComponents Orthonormalize FuzzyEq" },
+		Color3 = { P = "R G B", M = "ToHSV ToHex Lerp" },
+		UDim2 = { P = "X Y Width Height", M = "Lerp" },
+		UDim = { P = "Scale Offset", M = "" },
+		Ray = { P = "Origin Direction Unit", M = "ClosestPoint Distance" },
+		RaycastResult = { P = "Instance Position Normal Material Distance", M = "" },
+		Random = { P = "", M = "NextNumber NextInteger NextUnitVector Shuffle Clone" },
+		TweenInfo = { P = "Time EasingStyle EasingDirection RepeatCount Reverses DelayTime", M = "" },
+		BrickColor = { P = "Name Number Color r g b", M = "" },
+		NumberRange = { P = "Min Max", M = "" },
+		Rect = { P = "Min Max Width Height", M = "" },
+		EnumItem = { P = "Name Value EnumType", M = "" },
+		RBXScriptSignal = { P = "", M = "Connect Once Wait", always = true },
+		RBXScriptConnection = { P = "Connected", M = "Disconnect", always = true },
+	}
+	-- what the constructor tables hold (F = functions, P = plain values)
+	Ed.Ctor = {
+		Vector3 = { F = "new fromNormalId fromAxis", P = "zero one xAxis yAxis zAxis" },
+		Vector2 = { F = "new", P = "zero one xAxis yAxis" },
+		CFrame = { F = "new Angles lookAt lookAlong fromEulerAnglesXYZ fromEulerAnglesYXZ fromOrientation fromAxisAngle fromMatrix", P = "identity" },
+		Color3 = { F = "new fromRGB fromHSV fromHex", P = "" },
+		UDim2 = { F = "new fromOffset fromScale", P = "" },
+		UDim = { F = "new", P = "" },
+		Instance = { F = "new", P = "" },
+		TweenInfo = { F = "new", P = "" },
+		BrickColor = { F = "new random palette Red Blue Green White Black Yellow Gray", P = "" },
+		Random = { F = "new", P = "" },
+		Ray = { F = "new", P = "" },
+		Rect = { F = "new", P = "" },
+		NumberRange = { F = "new", P = "" },
+		NumberSequence = { F = "new", P = "" },
+		ColorSequence = { F = "new", P = "" },
+	}
+	Ed.Services = "Players Workspace Lighting ReplicatedStorage ReplicatedFirst ServerStorage ServerScriptService StarterGui StarterPack StarterPlayer Teams SoundService Chat TextChatService TweenService RunService UserInputService ContextActionService HttpService TeleportService MarketplaceService CollectionService Debris PhysicsService PathfindingService GuiService CoreGui VirtualUser VirtualInputManager Stats GroupService BadgeService LocalizationService MaterialService TextService ProximityPromptService Selection"
+	Ed.ClassNames = "Part WedgePart MeshPart SpawnLocation Seat Model Folder Humanoid Tool Script LocalScript ModuleScript RemoteEvent RemoteFunction BindableEvent BindableFunction StringValue IntValue NumberValue BoolValue ObjectValue CFrameValue Vector3Value Color3Value Frame TextLabel TextButton TextBox ImageLabel ImageButton ScrollingFrame ScreenGui BillboardGui SurfaceGui UICorner UIStroke UIListLayout UIGridLayout UIPadding UIGradient UIScale UIAspectRatioConstraint Sound Attachment Weld WeldConstraint Motor6D BodyVelocity BodyGyro BodyPosition LinearVelocity AlignPosition AlignOrientation Highlight PointLight SpotLight SurfaceLight ParticleEmitter Beam Trail Decal Texture Fire Smoke Sparkles Explosion ClickDetector ProximityPrompt Animation Camera Accessory Shirt Pants Configuration ForceField"
+
+	-- things you can type by name in a script: the globals, with what they are
+	local G = {
+		game = game, workspace = workspace, Enum = Enum, math = math, string = string, table = table, os = os, task = task, coroutine = coroutine,
+		utf8 = utf8, bit32 = bit32, debug = debug, Vector3 = Vector3, Vector2 = Vector2, CFrame = CFrame, Color3 = Color3, UDim2 = UDim2, UDim = UDim,
+		Instance = Instance, TweenInfo = TweenInfo, BrickColor = BrickColor, Random = Random, Ray = Ray, Rect = Rect, NumberRange = NumberRange,
+		ColorSequence = ColorSequence, NumberSequence = NumberSequence,
+	}
+	local SAFE = { GetService = true, FindFirstChild = true, WaitForChild = true, FindFirstChildOfClass = true, FindFirstChildWhichIsA = true, FindFirstAncestor = true, FindFirstAncestorOfClass = true, FindFirstAncestorWhichIsA = true }
+
+	-- splits "workspace.Lobby:FindFirstChild("Part1")" into steps. Works backwards from the end of the text
+	function Ed.ParseChain(s)
+		local segs = {}
+		local i = #s
+		while i > 0 do
+			local c = s:sub(i, i)
+			if c == ")" then
+				local depth, j = 0, i
+				while j > 0 do
+					local d = s:sub(j, j)
+					if d == ")" then depth += 1
+					elseif d == "(" then depth -= 1; if depth == 0 then break end end
+					j -= 1
+				end
+				if j == 0 then return nil end
+				local nm = s:sub(1, j - 1):match("([%a_][%w_]*)$")
+				if not nm then return nil end
+				table.insert(segs, 1, { k = "call", n = nm, a = s:sub(j + 1, i - 1) })
+				i = j - 1 - #nm
+			elseif c == "]" then
+				local j = s:sub(1, i):match(".*()%[")
+				if not j then return nil end
+				local inner = s:sub(j + 1, i - 1)
+				local lit = inner:match('^%s*"(.-)"%s*$') or inner:match("^%s*'(.-)'%s*$")
+				table.insert(segs, 1, { k = "idx", n = lit })
+				i = j - 1
+			elseif c:match("[%w_]") then
+				local nm = s:sub(1, i):match("([%a_][%w_]*)$")
+				if not nm then return nil end
+				table.insert(segs, 1, { k = "name", n = nm })
+				i -= #nm
+			else
+				break
+			end
+			local p = s:sub(i, i)
+			if (p == "." and s:sub(i - 1, i - 1) ~= ".") or p == ":" then i -= 1 else break end
+		end
+		return segs
+	end
+
+	function Ed.Global(n)
+		local v = G[n]
+		if v == nil then return nil end
+		return { live = v, gname = n }
+	end
+
+	-- the type of a variable: its last "local x = <expression>", a loop variable, or an event callback parameter
+	function Ed.LocalVar(name, src, depth)
+		if not name:match("^[%a_][%w_]*$") then return nil end
+		local expr
+		for line in src:gmatch("[^\n]+") do
+			local e = line:match("^%s*local%s+" .. name .. "%s*=%s*(.-)%s*;?%s*$")
+			if e then expr = e end
+		end
+		if expr then
+			expr = expr:gsub("%s*%-%-.*$", "")
+			local cls = expr:match('^Instance%.new%(%s*["\'](%w+)["\']')
+			if cls then return { stub = cls } end
+			local segs = Ed.ParseChain(expr)
+			if segs and #segs > 0 then
+				local r = Ed.Resolve(segs, src, depth + 1)
+				if r then return r end
+			end
+		end
+		for line in src:gmatch("[^\n]+") do
+			local inner = line:match("for%s+[%a_][%w_]*%s*,%s*" .. name .. "%s+in%s+i?pairs%((.*)%)%s*do")
+			if inner then
+				if inner:find(":%s*GetPlayers%(%)") then return { stub = "Player" } end
+				if inner:find(":%s*GetChildren%(%)") or inner:find(":%s*GetDescendants%(%)") then return { stub = "Instance" } end
+			end
+		end
+		local found
+		for chain, params in src:gmatch("([%w_%.]+)%s*:%s*Connect%(%s*function%s*%(([^%)]*)%)") do
+			local first = params:match("^%s*([%a_][%w_]*)")
+			if first == name then
+				local ev = chain:match("([%a_][%w_]*)$")
+				if ev and Ed.EvArgs[ev] then found = { stub = Ed.EvArgs[ev] } end
+			end
+		end
+		return found
+	end
+
+	function Ed.Step(cur, seg)
+		if seg.k == "call" then
+			local v, n = cur.live, seg.n
+			if typeof(v) == "Instance" and SAFE[n] then
+				local arg = seg.a:match('^%s*"(.-)"') or seg.a:match("^%s*'(.-)'")
+				if not arg then return nil end
+				local ok, r = pcall(function()
+					if n == "GetService" then return v:GetService(arg)
+					elseif n == "FindFirstChildOfClass" then return v:FindFirstChildOfClass(arg)
+					elseif n == "FindFirstChildWhichIsA" then return v:FindFirstChildWhichIsA(arg)
+					elseif n == "FindFirstAncestor" then return v:FindFirstAncestor(arg)
+					elseif n == "FindFirstAncestorOfClass" then return v:FindFirstAncestorOfClass(arg)
+					elseif n == "FindFirstAncestorWhichIsA" then return v:FindFirstAncestorWhichIsA(arg)
+					else return v:FindFirstChild(arg) end
+				end)
+				if ok and r ~= nil then return { live = r } end
+				return nil
+			end
+			if n == "Clone" then return cur end
+			local rt = Ed.Returns[n]
+			if rt then return { stub = rt } end
+			return nil
+		end
+		local n = seg.n
+		if not n then return nil end
+		if cur.live ~= nil then
+			local ok, r = pcall(function() return cur.live[n] end)
+			if ok and r ~= nil and typeof(r) ~= "function" then return { live = r } end
+			return nil
+		end
+		if cur.stub and Ed.PropTypes[n] then return { stub = Ed.PropTypes[n] } end
+		return nil
+	end
+
+	function Ed.Resolve(segs, src, depth)
+		depth = depth or 0
+		if depth > 4 or not segs or #segs == 0 then return nil end
+		local first = segs[1]
+		if first.k ~= "name" then return nil end
+		local cur = Ed.LocalVar(first.n, src, depth) or Ed.Global(first.n)
+		for i = 2, #segs do
+			if cur == nil then return nil end
+			cur = Ed.Step(cur, segs[i])
+		end
+		return cur
+	end
+
+	-- everything that can follow "." or ":" on this object
+	function Ed.Members(res, sep)
+		local items = {}
+		local function add(s, kind, call, bracket) items[#items + 1] = { s = s, kind = kind, call = call, bracket = bracket } end
+		local function addList(str, kind, call) for w in str:gmatch("%S+") do add(w, kind, call) end end
+		local seen = {}
+		local function dbAdd(name)
+			local c = Ed.DB[name]
+			if not c or seen[name] then return end
+			seen[name] = true
+			if sep == "." then addList(c.P, "prop"); addList(c.E, "event") else addList(c.M, "method", true) end
+		end
+		local function valAdd(name)
+			local vt = Ed.Val[name]
+			if not vt then return end
+			if vt.always then addList(vt.M, "method", true); addList(vt.P, "prop")
+			elseif sep == "." then addList(vt.P, "prop") else addList(vt.M, "method", true) end
+		end
+		if res.stub then
+			local nm = res.stub
+			while nm do dbAdd(nm); nm = Ed.DB[nm] and Ed.DB[nm].super end
+			valAdd(res.stub)
+			return items
+		end
+		local v = res.live
+		if res.gname and Ed.Ctor[res.gname] then
+			local ct = Ed.Ctor[res.gname]
+			addList(ct.F, "method", true)
+			addList(ct.P, "prop")
+		end
+		local t = typeof(v)
+		if t == "Instance" then
+			if sep == "." then
+				pcall(function()
+					local kids = v:GetChildren()
+					for i = 1, math.min(#kids, 500) do
+						local nm = kids[i].Name
+						local plain = nm:match("^[%a_][%w_]*$") and not Ed.Control[nm] and not Ed.Decl[nm] and not Ed.Const[nm]
+						add(nm, "child", false, not plain)
+					end
+				end)
+			end
+			for cname in pairs(Ed.DB) do
+				local ok, is = pcall(function() return v:IsA(cname) end)
+				if ok and is then dbAdd(cname) end
+			end
+		elseif t == "table" then
+			local n = 0
+			for k, val in pairs(v) do
+				if type(k) == "string" then
+					local isFn = typeof(val) == "function"
+					add(k, isFn and "method" or "prop", isFn)
+					n += 1
+					if n > 300 then break end
+				end
+			end
+		elseif t == "Enums" then
+			pcall(function()
+				for _, e in ipairs(v:GetEnums()) do add((tostring(e):gsub("^Enum%.", "")), "enum") end
+			end)
+		elseif t == "Enum" then
+			pcall(function()
+				for _, e in ipairs(v:GetEnumItems()) do add(e.Name, "enum") end
+			end)
+		elseif t == "string" then
+			for k, val in pairs(string) do if type(k) == "string" then add(k, "method", true) end end
+		else
+			valAdd(t)
+		end
+		return items
+	end
+
+	-- every name declared in the script so far
+	function Ed.Locals(src)
+		local out, seen = {}, {}
+		local function add(n, kind, call)
+			if n and n ~= "" and not seen[n] and not Ed.Control[n] and not Ed.Decl[n] and not Ed.Const[n] then
+				seen[n] = true
+				out[#out + 1] = { s = n, kind = kind, call = call }
+			end
+		end
+		local s = Strip(src)
+		for n in s:gmatch("local%s+function%s+([%a_][%w_]*)") do add(n, "func", true) end
+		for n in s:gmatch("function%s+([%a_][%w_]*)%s*%(") do add(n, "func", true) end
+		for n in s:gmatch("local%s+([%a_][%w_]*)") do add(n, "local") end
+		for n in s:gmatch("local%s+[%a_][%w_]*%s*,%s*([%a_][%w_]*)") do add(n, "local") end
+		for params in s:gmatch("function%s*[%w_%.:]*%(([^%)]*)%)") do
+			for p in params:gmatch("[%a_][%w_]*") do add(p, "local") end
+		end
+		for a, b in s:gmatch("for%s+([%a_][%w_]*)%s*,%s*([%a_][%w_]*)%s+in") do add(a, "local"); add(b, "local") end
+		for a in s:gmatch("for%s+([%a_][%w_]*)%s*=") do add(a, "local") end
+		return out
+	end
+
+	local KINDRANK = { ["local"] = 0, func = 0, child = 1, prop = 2, enum = 2, event = 3, method = 4, global = 5, class = 5, keyword = 6 }
+	-- Returns { items, ws (where the replaced word starts), word, sep, str } or nil
+	function Ed.Complete(text, cur)
+		if cur < 1 then return nil end
+		local before = text:sub(1, cur - 1)
+		local line = before:match("[^\n]*$")
+		local inStr, qChar, qStart = false, nil, nil
+		local i = 1
+		while i <= #line do
+			local c = line:sub(i, i)
+			if inStr then
+				if c == "\\" then i += 1 elseif c == qChar then inStr = false end
+			elseif c == '"' or c == "'" then
+				inStr, qChar, qStart = true, c, i
+			elseif c == "-" and line:sub(i + 1, i + 1) == "-" then
+				return nil
+			end
+			i += 1
+		end
+		local lineStart = #before - #line
+		local items, word, ws, sep, isStr = {}, "", cur, nil, false
+		if inStr then
+			isStr = true
+			ws = lineStart + qStart + 1
+			word = before:sub(ws)
+			local pre = before:sub(1, lineStart + qStart - 1)
+			if pre:match("Instance%.new%(%s*$") then
+				for w in Ed.ClassNames:gmatch("%S+") do items[#items + 1] = { s = w, kind = "class" } end
+			else
+				local meth = pre:match(":%s*([%a_][%w_]*)%s*%(%s*$")
+				if meth == "GetService" then
+					for w in Ed.Services:gmatch("%S+") do items[#items + 1] = { s = w, kind = "class" } end
+				elseif meth == "FindFirstChildOfClass" or meth == "FindFirstChildWhichIsA" then
+					for w in Ed.ClassNames:gmatch("%S+") do items[#items + 1] = { s = w, kind = "class" } end
+				elseif meth == "FindFirstChild" or meth == "WaitForChild" then
+					local objStr = (pre:gsub("%s*:%s*[%a_][%w_]*%s*%(%s*$", ""))
+					local res = Ed.Resolve(Ed.ParseChain(objStr), before)
+					if res and typeof(res.live) == "Instance" then
+						pcall(function()
+							local kids = res.live:GetChildren()
+							for k = 1, math.min(#kids, 500) do items[#items + 1] = { s = kids[k].Name, kind = "child" } end
+						end)
+					end
+				end
+			end
+		else
+			word = before:match("[%a_][%w_]*$") or ""
+			ws = cur - #word
+			local pre = before:sub(1, #before - #word)
+			sep = pre:match("([%.:])$")
+			if sep and pre:sub(-2) == ".." then sep = nil end
+			if sep then
+				local segs = Ed.ParseChain(pre:sub(1, -2))
+				if not segs or #segs == 0 then return nil end
+				local res = Ed.Resolve(segs, before)
+				if not res then return nil end
+				items = Ed.Members(res, sep)
+			else
+				if #word < 1 then return nil end
+				for _, l in ipairs(Ed.Locals(before)) do if l.s ~= word then items[#items + 1] = l end end
+				for w in pairs(Ed.Funcs) do items[#items + 1] = { s = w, kind = "global", call = true } end
+				for w in pairs(Ed.Objs) do items[#items + 1] = { s = w, kind = "global" } end
+				for w in pairs(Ed.Control) do items[#items + 1] = { s = w, kind = "keyword" } end
+				for w in pairs(Ed.Decl) do items[#items + 1] = { s = w, kind = "keyword" } end
+				for w in pairs(Ed.Const) do items[#items + 1] = { s = w, kind = "keyword" } end
+				items[#items + 1] = { s = "self", kind = "keyword" }
+				-- loadstring with the HttpGet boilerplate already written, cursor between the quotes
+				local snip = 'loadstring(game:HttpGet(""))()'
+				items[#items + 1] = { s = "loadstring(http)", kind = "func", snip = snip, snipCur = #'loadstring(game:HttpGet("' + 1 }
+			end
+		end
+		local lw = word:lower()
+		local out, seen = {}, {}
+		for _, it in ipairs(items) do
+			local ls = it.s:lower()
+			local tier
+			if lw == "" or it.s:sub(1, #word) == word then tier = 1
+			elseif ls:sub(1, #lw) == lw then tier = 2
+			elseif #lw >= 2 and ls:find(lw, 1, true) then tier = 3 end
+			if tier and not seen[it.s] then
+				seen[it.s] = true
+				it.t, it.l = tier, ls
+				out[#out + 1] = it
+			end
+		end
+		table.sort(out, function(a, b)
+			if a.t ~= b.t then return a.t < b.t end
+			local ka, kb = KINDRANK[a.kind] or 9, KINDRANK[b.kind] or 9
+			if ka ~= kb then return ka < kb end
+			return a.l < b.l
+		end)
+		for k = #out, 61, -1 do out[k] = nil end
+		return { items = out, ws = ws, word = word, sep = sep, str = isStr }
+	end
+
 	function Ed.Clean(n)
-		n = tostring(n or ""):gsub("[^%w _%-%.]", "")
-		n = n:gsub("^[%s%.]+", ""):gsub("%s+$", "")
+		n = tostring(n or ""):gsub("\\", "/"):gsub("^%s+", ""):gsub("%s+$", "")
+		n = n:gsub("[^%w _%-%./]", ""):gsub("%.%.+", ".")
 		if n == "" then n = "script" end
 		local e = n:match("%.(%w+)$")
 		e = e and e:lower()
 		if e ~= "txt" and e ~= "lua" and e ~= "luau" then n = n .. ".lua" end
+		if not n:find("/", 1, true) then n = DIR .. "/" .. n end
 		return n
 	end
-	function Ed.HasFs()
-		return type(writefile) == "function" and type(readfile) == "function" and type(listfiles) == "function" and type(isfolder) == "function" and type(makefolder) == "function"
-	end
-	function Ed.EnsureDir()
-		if not isfolder("Zenith") then makefolder("Zenith") end
-		if not isfolder(DIR) then makefolder(DIR) end
+	function Ed.EnsureDirs(path)
+		local acc = ""
+		for seg in path:gmatch("([^/]+)/") do
+			acc = acc == "" and seg or (acc .. "/" .. seg)
+			if not isfolder(acc) then makefolder(acc) end
+		end
 	end
 	Ed.DIR = DIR
-	Ed.TextService = TextService
-	Ed.Pairs, Ed.Closers = Pairs, Closers
+	Ed.TextService = game:GetService("TextService")
 end
 
-Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor window with line numbers, syntax colors, auto-closing brackets and quotes, auto end, autocomplete and Run / Clear / Save / Load. Use the little tab on the left of your screen to open and close it. Ctrl+Enter runs the script.",
+Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor window with line numbers, Studio colors, auto-closing brackets and quotes, auto end and autocomplete that reads your game. Use the little tab on the left of your screen to open and close it. Ctrl+Enter runs the script.",
 	Settings = {
 		Slider("Text Size", 10, 24, 1, 14, "Size of the code."),
-		Toggle("Syntax Colors", true, "Colors keywords, strings, numbers and comments."),
+		Toggle("Syntax Colors", true, "Colors keywords, strings, numbers and comments like Roblox Studio."),
 		Toggle("Auto Pairs", true, "Closes brackets and quotes for you, and adds end after function, if, for and while lines."),
-		Toggle("Autocomplete", true, "Suggests names while you type. Tab or Enter picks one, Up and Down move through them."),
+		Toggle("Autocomplete", true, "Suggests names while you type. Tab or Enter picks the highlighted one, Up and Down or the mouse choose another."),
 	},
 	OnChanged = function(m, name) if m._restyle then m._restyle(name) end end,
 	OnEnable = function(m)
 		local Ed, V = ui.Ed, m.Values
 		local Closers = Ed.Closers
 		local FONTC = Enum.Font.Code
-		local BG, BAR, GUT = Color3.fromRGB(30, 30, 30), Color3.fromRGB(37, 37, 38), Color3.fromRGB(133, 133, 133)
+		local BG, BAR, TITLEC, GUT = Color3.fromRGB(37, 37, 37), Color3.fromRGB(45, 45, 45), Color3.fromRGB(30, 30, 30), Color3.fromRGB(110, 110, 110)
+		local TEXTC = Color3.fromRGB(204, 204, 204)
 		local W, H, TITLE, TOOL, STAT, GW = 700, 440, 28, 32, 22, 46
 		local vp = Camera.ViewportSize
 		if vp.X < 400 then vp = Vector2.new(1280, 720) end
@@ -3367,7 +3812,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 		m._win = win
 
 		-- title bar (drag it to move the window)
-		local title = New("Frame", { Size = UDim2.new(1, 0, 0, TITLE), BackgroundColor3 = BAR, BorderSizePixel = 0 }, win)
+		local title = New("Frame", { Size = UDim2.new(1, 0, 0, TITLE), BackgroundColor3 = TITLEC, BorderSizePixel = 0 }, win)
 		local acc = New("Frame", { Position = UDim2.new(0, 0, 1, -2), Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0 }, title)
 		Reg(acc, "BackgroundColor3")
 		New("TextLabel", { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -50, 1, 0), BackgroundTransparency = 1, Text = "Zenith Executor", Font = FONT_B, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left }, title)
@@ -3394,25 +3839,25 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 		-- toolbar
 		local tool = New("Frame", { Position = UDim2.fromOffset(0, TITLE), Size = UDim2.new(1, 0, 0, TOOL), BackgroundColor3 = BAR, BorderSizePixel = 0 }, win)
 		local function btn(text, x, w, cb, accent)
-			local b = New("TextButton", { Position = UDim2.fromOffset(x, 4), Size = UDim2.fromOffset(w, 24), BackgroundColor3 = Color3.fromRGB(58, 58, 62), BorderSizePixel = 0, Text = text, Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, tool)
+			local b = New("TextButton", { Position = UDim2.fromOffset(x, 4), Size = UDim2.fromOffset(w, 24), BackgroundColor3 = Color3.fromRGB(62, 62, 62), BorderSizePixel = 0, Text = text, Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, tool)
 			New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
 			if accent then Reg(b, "BackgroundColor3") end
 			b.MouseButton1Click:Connect(cb)
 			return b
 		end
-		local nameBox = New("TextBox", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 4), Size = UDim2.fromOffset(170, 24), BackgroundColor3 = BG, BorderSizePixel = 0, ClearTextOnFocus = false, Font = FONT, TextSize = 12, TextColor3 = WHITE, PlaceholderText = "script name", PlaceholderColor3 = C_DIM, Text = m._name or "", TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true }, tool)
-		New("UICorner", { CornerRadius = UDim.new(0, 4) }, nameBox)
-		New("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }, nameBox)
-		nameBox.FocusLost:Connect(function() m._name = nameBox.Text end)
+		-- one path box for both Save and Load: press the button, type a path, press Enter
+		local pathBox = New("TextBox", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 4), Size = UDim2.fromOffset(330, 24), BackgroundColor3 = BG, BorderSizePixel = 0, ClearTextOnFocus = false, Font = FONT, TextSize = 12, TextColor3 = WHITE, PlaceholderText = "Press Save or Load, then type a path", PlaceholderColor3 = C_DIM, Text = m._path or "", TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true }, tool)
+		New("UICorner", { CornerRadius = UDim.new(0, 4) }, pathBox)
+		New("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }, pathBox)
 
 		-- editor
 		local edit = New("Frame", { Position = UDim2.fromOffset(0, EDY), Size = UDim2.new(1, 0, 0, EDH), BackgroundColor3 = BG, BorderSizePixel = 0, ClipsDescendants = true }, win)
 		local gutter = New("Frame", { Size = UDim2.new(0, GW, 1, 0), BackgroundColor3 = BG, BorderSizePixel = 0, ClipsDescendants = true }, edit)
 		local gutLbl = New("TextLabel", { Position = UDim2.fromOffset(0, 2), Size = UDim2.new(1, -8, 0, 20), BackgroundTransparency = 1, Font = FONTC, TextSize = 14, TextColor3 = GUT, TextXAlignment = Enum.TextXAlignment.Right, TextYAlignment = Enum.TextYAlignment.Top, Text = "1" }, gutter)
 		local scroll = New("ScrollingFrame", { Position = UDim2.fromOffset(GW, 0), Size = UDim2.new(1, -GW, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 8, ScrollBarImageColor3 = Color3.fromRGB(90, 90, 96), CanvasSize = UDim2.fromOffset(0, 0), ScrollingDirection = Enum.ScrollingDirection.XY, ElasticBehavior = Enum.ElasticBehavior.Never }, edit)
-		local box = New("TextBox", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, MultiLine = true, ClearTextOnFocus = false, TextWrapped = false, Font = FONTC, TextSize = 14, TextColor3 = Color3.fromRGB(212, 212, 212), TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 1 }, scroll)
+		local box = New("TextBox", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, MultiLine = true, ClearTextOnFocus = false, TextWrapped = false, Font = FONTC, TextSize = 14, TextColor3 = TEXTC, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 1 }, scroll)
 		-- the colored copy of the text is drawn on top of the real box
-		local hl = New("TextLabel", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, RichText = true, TextWrapped = false, Font = FONTC, TextSize = 14, TextColor3 = Color3.fromRGB(212, 212, 212), TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 2, Active = false }, scroll)
+		local hl = New("TextLabel", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, RichText = true, TextWrapped = false, Font = FONTC, TextSize = 14, TextColor3 = TEXTC, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 2, Active = false }, scroll)
 
 		-- status bar
 		local stat = New("Frame", { Position = UDim2.new(0, 0, 1, -STAT), Size = UDim2.new(1, 0, 0, STAT), BorderSizePixel = 0 }, win)
@@ -3424,21 +3869,27 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			statL.TextColor3 = good == false and Color3.fromRGB(255, 205, 205) or WHITE
 		end
 
-		-- metrics of one character, so the cursor and popup can be placed
+		-- size of one character, so the cursor and the suggestion list can be placed
 		local charW, lineH = 8, 16
 		local function measure()
 			local ts = V["Text Size"]
-			local sz = Ed.TextService:GetTextSize("A", ts, FONTC, Vector2.new(10000, 10000))
-			charW, lineH = sz.X, sz.Y
-			if lineH < 4 then charW, lineH = ts * 0.55, ts + 2 end
+			local one = Ed.TextService:GetTextSize("AAAAAAAAAA", ts, FONTC, Vector2.new(100000, 100000))
+			local two = Ed.TextService:GetTextSize("A\nA", ts, FONTC, Vector2.new(100000, 100000))
+			charW, lineH = one.X / 10, two.Y / 2
+			if charW < 3 or lineH < 4 then charW, lineH = ts * 0.55, ts + 2 end
 		end
 
 		local busy, prevText = false, ""
-		local popup = New("Frame", { Visible = false, Size = UDim2.fromOffset(190, 20), BackgroundColor3 = Color3.fromRGB(37, 37, 38), BorderSizePixel = 0, ZIndex = 5 }, edit)
+		local ROWS, ROWH = 8, 20
+		local KCOL = { ["local"] = Color3.fromRGB(204, 204, 204), func = Color3.fromRGB(253, 251, 172), child = Color3.fromRGB(150, 220, 150), prop = Color3.fromRGB(97, 161, 241), event = Color3.fromRGB(255, 198, 0), method = Color3.fromRGB(190, 140, 240), enum = Color3.fromRGB(255, 198, 0), global = Color3.fromRGB(132, 214, 247), class = Color3.fromRGB(132, 214, 247), keyword = Color3.fromRGB(248, 109, 124) }
+		local KLET = { ["local"] = "v", func = "f", child = "o", prop = "p", event = "e", method = "m", enum = "n", global = "g", class = "c", keyword = "k" }
+		local popup = New("Frame", { Visible = false, Size = UDim2.fromOffset(220, 20), BackgroundColor3 = BAR, BorderSizePixel = 0, ZIndex = 5 }, edit)
 		New("UICorner", { CornerRadius = UDim.new(0, 4) }, popup)
-		New("UIStroke", { Color = Color3.fromRGB(70, 70, 76), Thickness = 1 }, popup)
+		New("UIStroke", { Color = Color3.fromRGB(80, 80, 84), Thickness = 1 }, popup)
 		New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, popup)
-		local sugg, sel, suggKey, quietAt = {}, 1, "", 0
+		local sugg, sel, top, suggKey, quietAt, lastRes, navAt = {}, 1, 1, "", 0, nil, 0
+		local rows = {}
+		local SELC, NORMC = Color3.fromRGB(14, 99, 156), BAR
 
 		local queueRefresh
 		local function setText(text, cursor)
@@ -3449,20 +3900,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			busy = false
 			if queueRefresh then queueRefresh() end
 		end
-		local function hidePopup() popup.Visible = false; sugg = {}; suggKey = "" end
-
-		-- the word being typed, plus what comes before it ("math." gives sep "." and base "math")
-		local function currentWord()
-			local cur = box.CursorPosition
-			if cur < 1 then return nil end
-			local before = box.Text:sub(1, cur - 1)
-			local w = before:match("[%a_][%w_]*$")
-			if not w then return nil end
-			local pre = before:sub(1, #before - #w)
-			local sep = pre:match("([%.:])$")
-			local base = sep and pre:sub(1, -2):match("([%a_][%w_]*)$") or nil
-			return w, sep, base
-		end
+		local function hidePopup() popup.Visible = false; sugg = {}; suggKey = ""; lastRes = nil end
 
 		local function cursorLC()
 			local cur = box.CursorPosition
@@ -3494,79 +3932,83 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			if nx ~= pos.X or ny ~= pos.Y then scroll.CanvasPosition = Vector2.new(math.max(0, nx), math.max(0, ny)) end
 		end
 
-		local function gather(word, sep, base)
-			local out, seen = {}, {}
-			local lw = word:lower()
-			local function add(s, weight)
-				if seen[s] then return end
-				if s:lower():sub(1, #lw) == lw then
-					seen[s] = true
-					out[#out + 1] = { s = s, w = weight }
-				end
+		local function accept(it)
+			local res = lastRes
+			if not res or not it then return hidePopup() end
+			local text, cur = box.Text, box.CursorPosition
+			local startIdx, ins, newCur = res.ws, it.s, nil
+			if it.snip then
+				ins = it.snip
+				newCur = startIdx + it.snipCur - 1
+			elseif it.bracket and res.sep == "." then
+				startIdx = res.ws - 1
+				ins = '["' .. it.s:gsub('"', '\\"') .. '"]'
+			elseif it.call and not res.str and text:sub(cur, cur) ~= "(" then
+				ins = it.s .. "()"
+				newCur = startIdx + #it.s + 1   -- between the parentheses
 			end
-			if sep then
-				if base and Ed.Members[base] then for w in Ed.Members[base]:gmatch("%S+") do add(w, 0) end end
-				if sep == ":" then for w in Ed.Methods:gmatch("%S+") do add(w, 1) end
-				else for w in Ed.Props:gmatch("%S+") do add(w, 1) end end
-			else
-				for _, w in ipairs(Ed.Globals) do add(w, 1) end
-				local n = 0
-				for w in box.Text:gmatch("[%a_][%w_]*") do
-					if #w >= 3 and w ~= word then
-						add(w, 2)
-						n += 1
-						if n > 400 then break end
-					end
-				end
-			end
-			table.sort(out, function(a, b)
-				if a.w ~= b.w then return a.w < b.w end
-				if #a.s ~= #b.s then return #a.s < #b.s end
-				return a.s < b.s
-			end)
-			local r = {}
-			for i = 1, math.min(8, #out) do r[i] = out[i].s end
-			return r
-		end
-
-		local function accept(s)
-			local w = currentWord()
-			if not w then return hidePopup() end
-			local cur, text = box.CursorPosition, box.Text
+			newCur = newCur or (startIdx + #ins)
 			quietAt = os.clock()
-			setText(text:sub(1, cur - 1 - #w) .. s .. text:sub(cur), cur - #w + #s)
+			setText(text:sub(1, startIdx - 1) .. ins .. text:sub(cur), newCur)
 			hidePopup()
 		end
 
+		local function paintRows()
+			for r, row in ipairs(rows) do
+				row.b.BackgroundColor3 = (top + r - 1 == sel) and SELC or NORMC
+			end
+		end
 		local function drawPopup()
-			for _, c in ipairs(popup:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
-			for i, s in ipairs(sugg) do
-				local b = New("TextButton", { Size = UDim2.new(1, 0, 0, 20), BackgroundColor3 = i == sel and Color3.fromRGB(4, 57, 94) or Color3.fromRGB(37, 37, 38), BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. s, Font = FONTC, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = i, ZIndex = 6 }, popup)
+			for _, row in ipairs(rows) do row.b:Destroy() end
+			rows = {}
+			local n = math.min(ROWS, #sugg - top + 1)
+			local longest = 12
+			for k = top, top + n - 1 do longest = math.max(longest, #sugg[k].s) end
+			local width = math.clamp(longest * charW + 54, 200, 380)
+			for r = 1, n do
+				local idx = top + r - 1
+				local it = sugg[idx]
+				local b = New("TextButton", { Size = UDim2.new(1, 0, 0, ROWH), BackgroundColor3 = NORMC, BorderSizePixel = 0, AutoButtonColor = false, Text = "", LayoutOrder = r, ZIndex = 6 }, popup)
+				New("TextLabel", { Position = UDim2.fromOffset(6, 0), Size = UDim2.fromOffset(16, ROWH), BackgroundTransparency = 1, Text = KLET[it.kind] or "?", Font = FONT_B, TextSize = 12, TextColor3 = KCOL[it.kind] or WHITE, ZIndex = 7 }, b)
+				New("TextLabel", { Position = UDim2.fromOffset(26, 0), Size = UDim2.new(1, -30, 1, 0), BackgroundTransparency = 1, Text = it.s, Font = FONTC, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 7 }, b)
+				b.MouseMoved:Connect(function() sel = idx; paintRows() end)
 				b.MouseButton1Down:Connect(function()
-					accept(s)
+					accept(it)
 					task.defer(function() box:CaptureFocus() end)
 				end)
+				rows[r] = { b = b }
 			end
-			popup.Size = UDim2.fromOffset(190, #sugg * 20)
+			popup.Size = UDim2.fromOffset(width, n * ROWH)
+			paintRows()
 		end
 
 		local function updatePopup()
+			if os.clock() - navAt < 0.15 then return end
 			if not V.Autocomplete or not box:IsFocused() or os.clock() - quietAt < 0.25 then return hidePopup() end
-			local w, sep, base = currentWord()
-			if not w or (#w < 2 and not sep) then return hidePopup() end
-			local list = gather(w, sep, base)
-			if #list == 0 or (#list == 1 and list[1] == w) then return hidePopup() end
-			local key = table.concat(list, ",")
-			if key ~= suggKey then sugg, sel, suggKey = list, 1, key end
+			local ok, res = pcall(Ed.Complete, box.Text, box.CursorPosition)
+			if not ok or not res or #res.items == 0 then return hidePopup() end
+			if #res.items == 1 and res.items[1].s == res.word then return hidePopup() end
+			local names = {}
+			for k = 1, math.min(#res.items, 12) do names[k] = res.items[k].s end
+			local key = table.concat(names, ",") .. "#" .. #res.items .. "@" .. res.ws
+			lastRes = res
+			if key ~= suggKey then sugg, sel, top, suggKey = res.items, 1, 1, key end
+			-- put the list under the cursor, measured from where the text really is on screen
 			local l, c = cursorLC()
-			local cp = scroll.CanvasPosition
-			local x = GW + 4 + c * charW - cp.X
-			local y = (l + 1) * lineH + 4 - cp.Y
-			local h = #sugg * 20
-			if y + h > EDH then y = y - lineH - h - 4 end
-			x = math.clamp(x, GW, math.max(GW, W - 200))
-			popup.Position = UDim2.fromOffset(x, math.max(0, y))
+			local lines = select(2, box.Text:gsub("\n", "")) + 1
+			local lh = lineH
+			if lines > 1 and box.TextBounds.Y > 0 then
+				local measured = box.TextBounds.Y / lines
+				if measured > lineH * 0.8 and measured < lineH * 1.5 then lh = measured end
+			end
 			drawPopup()
+			local cp = scroll.CanvasPosition
+			local x = GW + 4 + (c - #res.word) * charW - cp.X
+			local y = 2 + (l + 1) * lh - cp.Y + 2
+			local h, w = popup.Size.Y.Offset, popup.Size.X.Offset
+			if y + h > EDH then y = 2 + l * lh - cp.Y - h - 2 end
+			x = math.clamp(x, 0, math.max(0, W - w - 6))
+			popup.Position = UDim2.fromOffset(math.floor(x), math.floor(math.max(0, y)))
 			popup.Visible = true
 		end
 
@@ -3635,8 +4077,13 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 				local inner = indent .. (deeper and "    " or "")
 				if add == "end" or add == "until " then
 					if Ed.Unclosed(new:sub(1, cur - 2) .. new:sub(cur)) > 0 then
-						-- anything after the cursor on this line (like the ) of a Connect call) goes after the end
-						local text = new:sub(1, cur - 1) .. inner .. "\n" .. indent .. add .. rest .. after
+						-- close any parenthesis the line left open: Connect(function() gets "end)", not just "end"
+						local sp = Ed.Strip(trimmed)
+						local _, o = sp:gsub("%(", "")
+						local _, c2 = sp:gsub("%)", "")
+						local have = #(rest:match("^%)*") or "")
+						local extra = string.rep(")", math.max(0, o - c2 - have))
+						local text = new:sub(1, cur - 1) .. inner .. "\n" .. indent .. add .. extra .. rest .. after
 						setText(text, cur + #inner)
 						return true
 					end
@@ -3695,14 +4142,13 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 		end)
 		box:GetPropertyChangedSignal("TextBounds"):Connect(fit)
 		box:GetPropertyChangedSignal("CursorPosition"):Connect(function()
-			local c = box.CursorPosition
-			if c < 1 then return end
+			if busy or box.CursorPosition < 1 then return end
 			reveal()
 			updatePopup()
 			local l, col = cursorLC()
-			posL.Text = "Ln " .. (l + 1) .. ", Col " .. (col + 1)
+			if l then posL.Text = "Ln " .. (l + 1) .. ", Col " .. (col + 1) end
 		end)
-		box.FocusLost:Connect(function() task.delay(0.12, function() if not box:IsFocused() then hidePopup() end end) end)
+		box.FocusLost:Connect(function() task.delay(0.15, function() if not box:IsFocused() then hidePopup() end end) end)
 		scroll:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
 			gutLbl.Position = UDim2.fromOffset(0, 2 - scroll.CanvasPosition.Y)
 			if popup.Visible then updatePopup() end
@@ -3713,12 +4159,18 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			if i.KeyCode == Enum.KeyCode.Escape then hidePopup() return end
 			if popup.Visible and #sugg > 0 and (i.KeyCode == Enum.KeyCode.Up or i.KeyCode == Enum.KeyCode.Down) then
 				local keep = box.CursorPosition
-				sel = i.KeyCode == Enum.KeyCode.Down and (sel % #sugg) + 1 or ((sel - 2) % #sugg) + 1
+				navAt = os.clock()
+				if i.KeyCode == Enum.KeyCode.Down then sel = sel % #sugg + 1 else sel = (sel - 2) % #sugg + 1 end
+				if sel < top then top = sel elseif sel > top + ROWS - 1 then top = sel - ROWS + 1 end
 				drawPopup()
 				-- the arrow key also moved the caret; put it back
 				task.spawn(function()
 					RunService.RenderStepped:Wait()
-					if box:IsFocused() then box.CursorPosition = keep end
+					if box:IsFocused() then
+						busy = true
+						box.CursorPosition = keep
+						busy = false
+					end
 				end)
 			end
 		end)
@@ -3748,97 +4200,79 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			end)
 		end
 
+		local pending = nil
 		local function loadText(text, label)
 			text = tostring(text):gsub("\r", "")
 			setText(text, 1)
-			box.CursorPosition = 1
 			scroll.CanvasPosition = Vector2.zero
-			queueRefresh()
 			Status("Loaded " .. label)
 		end
-
-		local loadPanel, loadList, loadPath
-		local function fillList()
-			for _, c in ipairs(loadList:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
-			local files = {}
-			pcall(function() Ed.EnsureDir() files = listfiles(Ed.DIR) end)
-			table.sort(files)
-			local n = 0
-			for _, p in ipairs(files) do
-				local fname = tostring(p):match("([^/\\]+)$") or tostring(p)
-				local e = (fname:match("%.(%w+)$") or ""):lower()
-				if e == "txt" or e == "lua" or e == "luau" then
-					n += 1
-					local b = New("TextButton", { Size = UDim2.new(1, -8, 0, 24), BackgroundColor3 = Color3.fromRGB(45, 45, 48), BorderSizePixel = 0, Text = "  " .. fname, Font = FONT, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = n }, loadList)
-					New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
-					b.MouseButton1Click:Connect(function()
-						local ok, data = pcall(readfile, p)
-						if ok then loadText(data, fname); nameBox.Text = fname; m._name = fname; loadPanel.Visible = false
-						else Status("Could not read " .. fname, false) end
-					end)
-				end
+		local function doSave()
+			if type(writefile) ~= "function" or type(isfolder) ~= "function" or type(makefolder) ~= "function" then
+				return Status("This executor can't write files", false)
 			end
-			if n == 0 then
-				New("TextLabel", { Size = UDim2.new(1, -8, 0, 40), BackgroundTransparency = 1, Text = "No scripts in " .. Ed.DIR .. " yet.\nSave one, or type a path above.", Font = FONT, TextSize = 12, TextColor3 = C_DIM, LayoutOrder = 1 }, loadList)
+			local path = Ed.Clean(pathBox.Text)
+			local ok, err = pcall(function() Ed.EnsureDirs(path) writefile(path, box.Text) end)
+			if ok then
+				pathBox.Text, m._path = path, path
+				Status("Saved " .. path)
+				ui.Notify("Saved " .. path)
+			else
+				Status("Save failed: " .. tostring(err), false)
 			end
 		end
-		local function openPath(p)
-			p = tostring(p or ""):gsub("^%s+", ""):gsub("%s+$", "")
-			if p == "" then return Status("Type a file name or path first", false) end
+		local function doLoad()
+			if type(readfile) ~= "function" then return Status("This executor can't read files", false) end
+			local p = tostring(pathBox.Text or ""):gsub("\\", "/"):gsub("^%s+", ""):gsub("%s+$", "")
+			if p == "" then
+				local names = {}
+				pcall(function()
+					for _, f in ipairs(listfiles(Ed.DIR)) do
+						local nm = tostring(f):match("([^/\\]+)$")
+						local e = (nm and nm:match("%.(%w+)$") or ""):lower()
+						if e == "txt" or e == "lua" or e == "luau" then names[#names + 1] = nm end
+					end
+				end)
+				return Status(#names > 0 and ("Type one of: " .. table.concat(names, ", ")) or ("Type a path to a .txt, .lua or .luau file"), #names > 0)
+			end
 			local tries = { p, Ed.DIR .. "/" .. p }
 			for _, ext in ipairs({ ".lua", ".luau", ".txt" }) do
 				tries[#tries + 1] = p .. ext
 				tries[#tries + 1] = Ed.DIR .. "/" .. p .. ext
 			end
 			for _, t in ipairs(tries) do
-				local ext = (t:match("%.(%w+)$") or ""):lower()
-				if ext == "txt" or ext == "lua" or ext == "luau" then
+				local e = (t:match("%.(%w+)$") or ""):lower()
+				if e == "txt" or e == "lua" or e == "luau" then
 					local ok, data = pcall(readfile, t)
 					if ok and type(data) == "string" then
-						loadText(data, t:match("([^/\\]+)$") or t)
-						loadPanel.Visible = false
-						return
+						pathBox.Text, m._path = t, t
+						return loadText(data, t)
 					end
 				end
 			end
 			Status("No .txt, .lua or .luau file found for '" .. p .. "'", false)
 		end
-
-		loadPanel = New("Frame", { Visible = false, Size = UDim2.fromScale(1, 1), BackgroundColor3 = BG, BorderSizePixel = 0, ZIndex = 8 }, edit)
-		loadPath = New("TextBox", { Position = UDim2.fromOffset(8, 8), Size = UDim2.new(1, -250, 0, 26), BackgroundColor3 = Color3.fromRGB(45, 45, 48), BorderSizePixel = 0, ClearTextOnFocus = false, Font = FONT, TextSize = 13, TextColor3 = WHITE, PlaceholderText = "file name or path (.txt, .lua, .luau)", PlaceholderColor3 = C_DIM, Text = "", TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true }, loadPanel)
-		New("UICorner", { CornerRadius = UDim.new(0, 4) }, loadPath)
-		New("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, loadPath)
-		local function pbtn(text, xo, w, cb)
-			local b = New("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, xo, 0, 8), Size = UDim2.fromOffset(w, 26), BackgroundColor3 = Color3.fromRGB(58, 58, 62), BorderSizePixel = 0, Text = text, Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, loadPanel)
-			New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
-			b.MouseButton1Click:Connect(cb)
-			return b
-		end
-		pbtn("Open", -180, 60, function() openPath(loadPath.Text) end)
-		pbtn("Refresh", -116, 64, function() fillList() end)
-		pbtn("Close", -8, 100 - 44, function() loadPanel.Visible = false end)
-		loadList = New("ScrollingFrame", { Position = UDim2.fromOffset(8, 44), Size = UDim2.new(1, -16, 1, -52), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 6, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, loadPanel)
-		New("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, loadList)
-
-		btn("Run", 8, 56, function() m._run() end, true)
-		btn("Clear", 70, 56, function() setText("", 1); queueRefresh(); Status("Cleared"); box:CaptureFocus() end)
-		btn("Save", 132, 56, function()
-			if not Ed.HasFs() then return Status("This executor can't write files", false) end
-			local name = Ed.Clean(nameBox.Text)
-			local ok, err = pcall(function() Ed.EnsureDir() writefile(Ed.DIR .. "/" .. name, box.Text) end)
-			if ok then
-				nameBox.Text, m._name = name, name
-				Status("Saved " .. Ed.DIR .. "/" .. name)
-				ui.Notify("Saved " .. name)
-			else
-				Status("Save failed: " .. tostring(err), false)
+		pathBox.FocusLost:Connect(function(enter)
+			local what = pending
+			pending = nil
+			pathBox.PlaceholderText = "Press Save or Load, then type a path"
+			if what and enter then
+				if what == "save" then doSave() else doLoad() end
+			elseif what then
+				Status("Cancelled")
 			end
 		end)
-		btn("Load", 194, 56, function()
-			if not Ed.HasFs() then return Status("This executor can't read files", false) end
-			fillList()
-			loadPanel.Visible = true
-		end)
+		local function ask(what)
+			pending = what
+			pathBox.PlaceholderText = what == "save" and "Save as... (like myscript.lua), then press Enter" or "Open which file? (.txt .lua .luau), then press Enter"
+			Status(what == "save" and "Type where to save it, then press Enter" or "Type the file to open, then press Enter (empty lists your saved scripts)")
+			pathBox:CaptureFocus()
+		end
+
+		btn("Run", 8, 56, function() m._run() end, true)
+		btn("Clear", 70, 56, function() setText("", 1); Status("Cleared"); box:CaptureFocus() end)
+		btn("Save", 132, 56, function() ask("save") end)
+		btn("Load", 194, 56, function() ask("load") end)
 
 		function m._restyle(name)
 			local ts = V["Text Size"]
@@ -3855,8 +4289,6 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 			startText = "-- Zenith Executor\n-- Ctrl+Enter runs the script\n\nprint(\"Hello from Zenith\")\n"
 		end
 		setText(startText, #startText + 1)
-		measure()
-		queueRefresh()
 		setOpen(true)
 		m._getText = function() return box.Text end
 	end,
@@ -3867,7 +4299,6 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor 
 		if m._tab then m._tab:Destroy() m._tab = nil end
 	end,
 }
-
 
 Module{ Name = "Waypoints", Category = "Utility", Passive = true, NoSave = true, Desc = "Ten waypoint slots for the game you are in. Name them, save your position, and teleport back. They are kept per game in their own file, separate from your config.",
 	Settings = {
