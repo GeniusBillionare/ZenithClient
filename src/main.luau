@@ -151,6 +151,20 @@ end
 local function Reg(inst, prop, offset)
 	AddPainter(inst, function() inst[prop] = Accent(offset) end)
 end
+-- the per-frame version of Repaint for animated themes. Anything inside the menu is only repainted while the menu is
+-- open (it repaints everything as soon as the menu opens again), so a closed menu costs almost nothing.
+function ui.RepaintLive()
+	local open = ui.MenuOpen
+	for i = #Painters, 1, -1 do
+		local p = Painters[i]
+		if not p.inst.Parent then
+			table.remove(Painters, i)
+		else
+			if p.menu == nil then p.menu = ui.MenuFrame ~= nil and p.inst:IsDescendantOf(ui.MenuFrame) end
+			if open or not p.menu then p.fn() end
+		end
+	end
+end
 
 local C_HEAD, C_ROW, C_ROWHOV, C_SET = Color3.fromRGB(16, 16, 22), Color3.fromRGB(24, 24, 32), Color3.fromRGB(38, 38, 50), Color3.fromRGB(15, 15, 20)
 local C_DIM, C_LIGHT, WHITE = Color3.fromRGB(135, 135, 150), Color3.fromRGB(200, 200, 212), Color3.new(1, 1, 1)
@@ -1006,139 +1020,184 @@ Module{ Name = "Spider", Category = "Movement", Desc = "Climb up walls by walkin
 		end
 	end }
 
--- FreeClimb: grab any wall by walking or jumping into it. A BodyVelocity carries you along the wall, so the wall's own
--- collision and gravity are handled by physics, and the wall is re-scanned every frame so angled walls and corners work.
+-- FreeClimb: grab any wall by walking or jumping into it. A LinearVelocity carries you along the wall (so gravity and the
+-- wall's collision never fight your movement), an AlignOrientation turns you to face it, and the wall is re-scanned every
+-- frame with the wall normal smoothed, so angled walls, curves and corners work without snapping.
 ui.FC = {}
-function ui.FC.Wall(from, dir, len)
-	local hit = workspace:Raycast(from, dir * len, RayParams())
-	if not hit or hit.Instance:IsA("TrussPart") or not hit.Instance.CanCollide then return nil end
-	local mdl = hit.Instance:FindFirstAncestorOfClass("Model")
+function ui.FC.Wall(rp, from, dir, len)
+	local hit = workspace:Raycast(from, dir * len, rp)
+	if not hit then return nil end
+	local inst = hit.Instance
+	if not inst.CanCollide or inst:IsA("TrussPart") then return nil end
+	local mdl = inst:FindFirstAncestorOfClass("Model")
 	if mdl and mdl:FindFirstChildOfClass("Humanoid") then return nil end
-	if hit.Normal.Y > 0.75 or hit.Normal.Y < -0.75 then return nil end
+	if math.abs(hit.Normal.Y) > 0.7 then return nil end
 	return hit
+end
+function ui.FC.Clear(m)
+	for _, k in ipairs({ "_lv", "_ao", "_att" }) do
+		if m[k] then m[k]:Destroy(); m[k] = nil end
+	end
+end
+function ui.FC.Build(m, r, n)
+	ui.FC.Clear(m)
+	m._att = New("Attachment", { Name = "ZenithClimb" }, r)
+	m._lv = New("LinearVelocity", { Attachment0 = m._att, RelativeTo = Enum.ActuatorRelativeTo.World, VelocityConstraintMode = Enum.VelocityConstraintMode.Vector, MaxForce = math.huge, VectorVelocity = Vector3.zero }, r)
+	m._ao = New("AlignOrientation", { Attachment0 = m._att, Mode = Enum.OrientationAlignmentMode.OneAttachment, RigidityEnabled = false, MaxTorque = math.huge, Responsiveness = 30, CFrame = CFrame.lookAt(Vector3.zero, -n) }, r)
 end
 function ui.FC.Stop(m, vel, cool)
 	m._c = nil
-	if m._bv then m._bv:Destroy(); m._bv = nil end
+	ui.FC.Clear(m)
 	local h, r = Hum(), Root()
 	if h then
-		h.AutoRotate = true
+		h.AutoRotate = ui.Def.AutoRotate ~= false
 		pcall(function()
 			h:SetStateEnabled(Enum.HumanoidStateType.Freefall, true)
 			h:SetStateEnabled(Enum.HumanoidStateType.Running, true)
 			h:ChangeState(Enum.HumanoidStateType.Freefall)
 		end)
 	end
-	if r then r.AssemblyLinearVelocity = vel or Vector3.zero end
+	if r then
+		r.AssemblyLinearVelocity = vel or Vector3.zero
+		r.AssemblyAngularVelocity = Vector3.zero
+	end
 	m._cool = os.clock() + (cool or 0.5)
 end
-Module{ Name = "FreeClimb", Category = "Movement", Desc = "Climb any wall like a ladder. Walk or jump into a wall to grab it, then W and S go up and down, A and D go sideways, and you can mix them for diagonals. Jump, touch the ground or reach the top to let go.",
+Module{ Name = "FreeClimb", Category = "Movement", Desc = "Climb any wall like a ladder. Walk or jump into a wall to grab it, then W and S go up and down, A and D go sideways, and you can mix them for diagonals. Jump to push off, touch the ground to let go, and climbing over the top steps you onto the ledge.",
+	Settings = {
+		Mode("Grab", { "Walk Into", "Jump Into" }, "Walk Into", "Walk Into grabs any wall you walk into. Jump Into only grabs while you are in the air, so walking along walls never catches you.", true),
+		Slider("Speed", 5, 80, 1, 24, "How fast you climb, in studs per second."),
+		Toggle("Top Out", true, "Climbing up past the edge of a wall steps you over the ledge instead of stopping at the top."),
+		Toggle("Face Wall", true, "Turns your character to face the wall while you climb."),
+	},
 	OnEnable = function(m)
 		m._c, m._cool, m._jump = nil, 0, false
 		Hook(m, UIS.JumpRequest, function() m._jump = true end)
 	end,
-	OnDisable = function(m) if m._c then ui.FC.Stop(m) end end,
-	OnTick = function(m)
+	OnDisable = function(m)
+		if m._c then ui.FC.Stop(m, nil, 0) else ui.FC.Clear(m) end
+	end,
+	OnTick = function(m, dt)
 		local h, r = Hum(), Root()
 		if not h or not r or h.Health <= 0 or h.Sit then
 			if m._c then ui.FC.Stop(m) end
 			return
 		end
-		local now, c = os.clock(), m._c
+		local V, now, c = m.Values, os.clock(), m._c
+		local rp = RayParams()
+
+		-- not climbing: look for a wall to grab
 		if not c then
 			m._jump = false
-			if now < m._cool or h.MoveDirection.Magnitude < 0.1 then return end
-			local md = Vector3.new(h.MoveDirection.X, 0, h.MoveDirection.Z).Unit
+			if now < m._cool then return end
+			local md = h.MoveDirection
+			if md.Magnitude < 0.1 then return end
+			if V.Grab == "Jump Into" and h.FloorMaterial ~= Enum.Material.Air then return end
+			local flat = Vector3.new(md.X, 0, md.Z)
+			if flat.Magnitude < 0.1 then return end
+			flat = flat.Unit
 			local hit
-			-- feel for a wall at a few heights in front of you
 			for _, dy in ipairs({ 0, 1.8, -1.2 }) do
-				local ht = ui.FC.Wall(r.Position + Vector3.new(0, dy, 0), md, 3.4)
-				if ht and md:Dot(-ht.Normal) > 0.3 then hit = ht break end
+				local ht = ui.FC.Wall(rp, r.Position + Vector3.new(0, dy, 0), flat, 3)
+				if ht and flat:Dot(-ht.Normal) > 0.35 then hit = ht break end
 			end
-			if hit then
-				m._c = { n = hit.Normal, t = now + 0.3 }
-				local bv = Instance.new("BodyVelocity")
-				bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
-				bv.Velocity = Vector3.zero
-				bv.Parent = r
-				m._bv = bv
-				h.AutoRotate = false
-				pcall(function()
-					h:SetStateEnabled(Enum.HumanoidStateType.Freefall, false)
-					h:SetStateEnabled(Enum.HumanoidStateType.Running, false)
-					h:ChangeState(Enum.HumanoidStateType.Climbing)
-				end)
-			end
+			if not hit then return end
+			local n = Vector3.new(hit.Normal.X, 0, hit.Normal.Z).Unit
+			m._c = { n = n, t0 = now }
+			ui.FC.Build(m, r, n)
+			m._ao.Enabled = V["Face Wall"]
+			if V["Face Wall"] then h.AutoRotate = false end
+			pcall(function()
+				h:SetStateEnabled(Enum.HumanoidStateType.Freefall, false)
+				h:SetStateEnabled(Enum.HumanoidStateType.Running, false)
+				h:ChangeState(Enum.HumanoidStateType.Climbing)
+			end)
 			return
 		end
+
+		-- the character was replaced (respawn): drop everything
+		if not m._lv or m._lv.Parent ~= r then ui.FC.Stop(m, nil, 0.3) return end
+
 		local n = c.n
+		local up = Vector3.yAxis
+		local right = (-n):Cross(up)
+		right = right.Magnitude > 0.01 and right.Unit or Vector3.xAxis
+
 		-- jumping lets go and pushes you off the wall
 		local jumped = m._jump or h.Jump or Down(Enum.KeyCode.Space)
 		m._jump = false
-		if jumped and now > c.t then
-			ui.FC.Stop(m, n * 18 + Vector3.new(0, h.JumpPower * 0.85, 0), 0.5)
+		if jumped and now - c.t0 > 0.25 then
+			ui.FC.Stop(m, n * 20 + Vector3.new(0, h.JumpPower * 0.8, 0), 0.5)
 			return
 		end
+
 		local mv = ui.MoveVec()
 		local x = (Down(Enum.KeyCode.D) and 1 or 0) - (Down(Enum.KeyCode.A) and 1 or 0) + mv.X
 		local y = (Down(Enum.KeyCode.W) and 1 or 0) - (Down(Enum.KeyCode.S) and 1 or 0) + mv.Y
 		local inp = Vector3.new(x, y, 0)
 		if inp.Magnitude > 1 then inp = inp.Unit end
-		local function axes(nn)
-			local up = (Vector3.yAxis - nn * nn.Y).Unit
-			local right = (-nn):Cross(Vector3.yAxis)
-			return up, (right.Magnitude > 0.01 and right.Unit or Vector3.xAxis)
-		end
-		local up, right = axes(n)
 		local pos = r.Position
-		-- touching the ground again ends it, unless you are still climbing up
-		if now > c.t and inp.Y <= 0.1 and workspace:Raycast(pos, Vector3.new(0, -(h.HipHeight + r.Size.Y / 2 + 0.5), 0), RayParams()) then
-			ui.FC.Stop(m, Vector3.zero, 0.4)
-			return
-		end
-		-- top phase: keep climbing straight up until the feet are above the ledge, then walk onto it
+		local speed = V.Speed
+
+		-- top phase: climb straight up until the feet are above the ledge, then step onto it
 		if c.top then
-			local over = Vector3.new(-c.n.X, 0, -c.n.Z)
-			over = over.Magnitude > 0.01 and over.Unit or Vector3.zero
-			local dn = workspace:Raycast(pos + over * 1.5, Vector3.new(0, -8, 0), RayParams())
-			if (dn and dn.Normal.Y > 0.5 and pos.Y - dn.Position.Y >= 2.8) or now - c.top > 1.5 then
+			local over = -n
+			local dn = workspace:Raycast(pos + over * 1.6, Vector3.new(0, -8, 0), rp)
+			if (dn and dn.Normal.Y > 0.5 and pos.Y - dn.Position.Y >= 2.8) or now - c.top > 1.2 then
 				ui.FC.Stop(m, over * 10, 0.8)
 				return
 			end
-			m._bv.Velocity = over * 4 + Vector3.new(0, math.max(h.WalkSpeed, 10), 0)
+			m._lv.VectorVelocity = over * 5 + Vector3.new(0, math.max(speed, 12), 0)
 			return
 		end
-		-- find the wall we are on: straight ahead first, then around inside and outside corners
-		local hit = ui.FC.Wall(pos + n * 0.5, -n, 3.2)
-		if not hit and math.abs(inp.X) > 0.1 then
-			local sx = inp.X > 0 and 1 or -1
-			hit = ui.FC.Wall(pos, right * sx, 2.4)
-			if not hit then hit = ui.FC.Wall(pos + right * sx * 2.6 - n * 2.4, -right * sx, 3.4) end
-		end
-		if not hit then
-			c.miss = c.miss or now
-			if now - c.miss > 0.4 then ui.FC.Stop(m, Vector3.zero, 0.4) end
-			m._bv.Velocity = Vector3.zero
-			return
-		end
-		c.miss = nil
-		-- reached the top: nothing at head height any more, so step up and over the ledge
-		if inp.Y > 0.1 then
-			local head = ui.FC.Wall(pos + Vector3.new(0, 2.6, 0) + hit.Normal * 0.5, -hit.Normal, 3.2)
-			if not head then
-				c.n, c.top = hit.Normal, now
+
+		-- touching the ground while not climbing up ends it
+		if now - c.t0 > 0.3 and inp.Y <= 0.1 then
+			local feet = h.HipHeight + r.Size.Y / 2 + 0.6
+			if workspace:Raycast(pos, Vector3.new(0, -feet, 0), rp) then
+				ui.FC.Stop(m, Vector3.zero, 0.4)
 				return
 			end
 		end
-		local nn = hit.Normal
-		c.n = nn
-		up, right = axes(nn)
-		-- keep a fixed distance from the wall, face it, and carry the character along it
-		local dist = (pos - hit.Position):Dot(nn)
-		local np = pos + nn * math.clamp(1.3 - dist, -2.5, 2.5)
-		r.CFrame = CFrame.lookAt(np, np - nn, Vector3.yAxis)
-		r.AssemblyAngularVelocity = Vector3.zero
-		m._bv.Velocity = (right * inp.X + up * inp.Y) * math.max(h.WalkSpeed, 10)
+
+		-- find the wall we are on: straight ahead first, then around inside and outside corners
+		local hit = ui.FC.Wall(rp, pos + n * 0.4, -n, 3.2)
+		if not hit and math.abs(inp.X) > 0.1 then
+			local sx = inp.X > 0 and 1 or -1
+			hit = ui.FC.Wall(rp, pos, right * sx, 2.4)
+			if not hit then hit = ui.FC.Wall(rp, pos + right * sx * 2.6 - n * 2.4, -right * sx, 3.4) end
+		end
+		if not hit then
+			c.miss = c.miss or now
+			if now - c.miss > 0.35 then ui.FC.Stop(m, Vector3.zero, 0.4) return end
+			m._lv.VectorVelocity = Vector3.zero
+			return
+		end
+		c.miss = nil
+
+		-- smooth the wall normal so curved walls and corners turn you gradually instead of snapping
+		local hn = Vector3.new(hit.Normal.X, 0, hit.Normal.Z)
+		if hn.Magnitude > 0.01 then
+			local nn = n:Lerp(hn.Unit, math.min(1, dt * 12))
+			if nn.Magnitude > 0.01 then n = nn.Unit; c.n = n end
+		end
+		right = (-n):Cross(up)
+		right = right.Magnitude > 0.01 and right.Unit or Vector3.xAxis
+
+		-- reached the top: nothing at head height any more while you are going up, so step up and over the ledge
+		if V["Top Out"] and inp.Y > 0.1 then
+			local head = ui.FC.Wall(rp, pos + Vector3.new(0, 2.6, 0) + n * 0.4, -n, 3.2)
+			if not head then
+				c.top = now
+				return
+			end
+		end
+
+		-- carry you along the wall, and keep a fixed distance from it so you never sink in or drift off
+		local dist = (pos - hit.Position):Dot(n)
+		local stick = math.clamp((dist - 1.15) * 12, -8, 8)
+		m._lv.VectorVelocity = (right * inp.X + up * inp.Y) * speed + (-n) * stick
+		if V["Face Wall"] then m._ao.CFrame = CFrame.lookAt(Vector3.zero, -n) end
 		if h:GetState() ~= Enum.HumanoidStateType.Climbing then pcall(function() h:ChangeState(Enum.HumanoidStateType.Climbing) end) end
 	end }
 
@@ -1984,9 +2043,15 @@ Module{ Name = "Crosshair", Category = "Render", Desc = "Draws a custom crosshai
 end
 
 local fpsAvg = 60
+-- ping only changes a few times a second, so it is read twice a second instead of every frame
+local pingAt, pingVal = 0, 0
 local function GetPing()
+	local now = os.clock()
+	if now - pingAt < 0.5 then return pingVal end
+	pingAt = now
 	local ok, v = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
-	return ok and math.floor(v) or 0
+	pingVal = ok and math.floor(v) or 0
+	return pingVal
 end
 local HUDm
 HUDm = Module{ Name = "HUD", Category = "Render", Desc = "Shows the Zenith title above the array list and FPS, ping and coordinates in the bottom left.",
@@ -2045,6 +2110,10 @@ HUDm = Module{ Name = "HUD", Category = "Render", Desc = "Shows the Zenith title
 		if not m._info then return end
 		local V = m.Values
 		fpsAvg += (1 / math.max(dt, 1e-4) - fpsAvg) * 0.05
+		-- the text is rebuilt 20 times a second instead of every frame; everything below uses the time since the last rebuild
+		m._acc = (m._acc or 0) + dt
+		if m._acc < 0.05 then return end
+		dt, m._acc = m._acc, 0
 		local main = V["Theme Accent"] and Accent() or V["Watermark Color"]
 		local bg, tr = V["Background Color"], 1 - V["Background Opacity"]
 
@@ -2090,6 +2159,220 @@ HUDm = Module{ Name = "HUD", Category = "Render", Desc = "Shows the Zenith title
 		m._label.TextSize = V["Text Size"]
 		m._label.TextColor3 = V["Text Color"]
 		m._label.Text = table.concat(lines, "\n")
+	end }
+
+-- a transparent pad laid over a HUD element: while the menu is open you can drag the element anywhere
+function ui.DragPad(frame, title, onSave)
+	local pad = New("TextButton", { Name = "ZenithDragPad", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Visible = false, ZIndex = 20 }, frame)
+	pad.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then ui.BeginDrag(frame, i, onSave) end
+	end)
+	ui.AddHover(pad, function() return ui.HoverText(title, "Drag to move it while the menu is open.") end, pad)
+	return pad
+end
+
+Module{ Name = "Keystrokes", Category = "Render", Desc = "Shows WASD, the mouse buttons and the space bar on screen, lighting up as you press them, with a clicks-per-second counter. Drag it where you want it while the menu is open.",
+	Settings = {
+		Slider("Size", 24, 64, 1, 34, "Size of each key in pixels."),
+		Slider("Opacity", 0.1, 1, 0.05, 0.55, "How solid the keys are when not pressed."),
+		Toggle("Show Mouse", true, "Shows the left and right mouse buttons."),
+		Toggle("Show CPS", true, "Shows clicks per second on the mouse buttons."),
+		Toggle("Show Space", true, "Shows the space bar."),
+	},
+	OnChanged = function(m, name) if m._build and name ~= "Show CPS" then m._build() end end,
+	OnEnable = function(m)
+		m._clicks = { {}, {} }
+		local vp = Camera.ViewportSize
+		if vp.X < 400 then vp = Vector2.new(1280, 720) end
+		local holder = New("Frame", { Name = "ZenithKeystrokes", Position = m._pos or UDim2.fromOffset(16, math.floor(vp.Y * 0.5)), Size = UDim2.fromOffset(10, 10), BackgroundTransparency = 1, ZIndex = 2 }, ui.Gui)
+		m._holder = holder
+		m._pad = ui.DragPad(holder, "Keystrokes", function() m._pos = holder.Position end)
+		Hook(m, UIS.InputBegan, function(i)
+			if ui.MenuOpen then return end
+			local idx = (i.UserInputType == Enum.UserInputType.MouseButton1 and 1) or (i.UserInputType == Enum.UserInputType.MouseButton2 and 2) or nil
+			if idx then local l = m._clicks[idx]; l[#l + 1] = os.clock() end
+		end)
+		function m._build()
+			for _, k in ipairs(m._keys or {}) do k.f:Destroy() end
+			local keys = {}
+			m._keys = keys
+			local V = m.Values
+			local u, g = V.Size, 4
+			local function key(id, code, x, y, w, h, text, ts)
+				local f = New("Frame", { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 1 - V.Opacity, BorderSizePixel = 0 }, holder)
+				New("UICorner", { CornerRadius = UDim.new(0, 5) }, f)
+				local l = New("TextLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Font = FONT_B, TextSize = ts or math.max(10, math.floor(u * 0.42)), TextColor3 = WHITE, Text = text }, f)
+				keys[#keys + 1] = { f = f, l = l, id = id, code = code, text = text, state = false }
+			end
+			local totalW = u * 3 + g * 2
+			key("W", Enum.KeyCode.W, u + g, 0, u, u, "W")
+			key("A", Enum.KeyCode.A, 0, u + g, u, u, "A")
+			key("S", Enum.KeyCode.S, u + g, u + g, u, u, "S")
+			key("D", Enum.KeyCode.D, 2 * (u + g), u + g, u, u, "D")
+			local y = 2 * (u + g)
+			if V["Show Mouse"] then
+				local w = math.floor((totalW - g) / 2)
+				local ts = math.max(9, math.floor(u * 0.32))
+				key("M1", Enum.UserInputType.MouseButton1, 0, y, w, u, "LMB", ts)
+				key("M2", Enum.UserInputType.MouseButton2, w + g, y, totalW - w - g, u, "RMB", ts)
+				y += u + g
+			end
+			if V["Show Space"] then
+				local h = math.floor(u * 0.6)
+				key("Space", Enum.KeyCode.Space, 0, y, totalW, h, "SPACE", math.max(9, math.floor(u * 0.3)))
+				y += h + g
+			end
+			holder.Size = UDim2.fromOffset(totalW, y - g)
+		end
+		m._build()
+	end,
+	OnDisable = function(m)
+		if m._holder then m._holder:Destroy() end
+		m._holder, m._pad, m._keys, m._build = nil, nil, nil, nil
+	end,
+	OnRender = function(m)
+		if not m._holder then return end
+		m._pad.Visible = ui.MenuOpen == true
+		local V, now = m.Values, os.clock()
+		for _, k in ipairs(m._keys) do
+			local down
+			if k.id == "M1" or k.id == "M2" then down = UIS:IsMouseButtonPressed(k.code) else down = UIS:IsKeyDown(k.code) end
+			if down then
+				k.f.BackgroundColor3, k.f.BackgroundTransparency = Accent(), 0.1
+				k.state = true
+			elseif k.state then
+				k.f.BackgroundColor3, k.f.BackgroundTransparency = Color3.new(0, 0, 0), 1 - V.Opacity
+				k.state = false
+			end
+			if k.id == "M1" or k.id == "M2" then
+				local list = m._clicks[k.id == "M1" and 1 or 2]
+				while list[1] and now - list[1] > 1 do table.remove(list, 1) end
+				local txt = V["Show CPS"] and (k.text .. "\n" .. #list) or k.text
+				if k.l.Text ~= txt then k.l.Text = txt end
+			end
+		end
+	end }
+
+Module{ Name = "Minimap", Category = "Render", Desc = "A small radar showing nearby players as dots, with you in the center. Drag it where you want it while the menu is open.",
+	Settings = {
+		Slider("Size", 100, 320, 5, 160, "Width and height of the minimap in pixels."),
+		Slider("Range", 30, 1000, 10, 150, "How many studs from you reach the edge of the map."),
+		Mode("Shape", { "Circle", "Square" }, "Circle", "The outline of the map."),
+		Toggle("Rotate With Camera", true, "The top of the map is whatever way your camera looks. Turn it off to keep north at the top."),
+		Mode("Color", ColorModes, "Accent", D_COLOR),
+		Slider("Dot Size", 4, 14, 1, 7, "Size of each player dot in pixels."),
+		Slider("Opacity", 0, 1, 0.05, 0.4, "How solid the map's background is."),
+		Toggle("Edge Dots", true, "Players beyond the range are shown on the edge of the map instead of disappearing."),
+		Toggle("Team Check", false, D_TEAM),
+	},
+	OnChanged = function(m, name)
+		if m._make and (name == "Size" or name == "Shape" or name == "Opacity") then m._make() end
+	end,
+	OnEnable = function(m)
+		function m._make()
+			if m._map then m._map:Destroy() end
+			m._dots = {}
+			local V = m.Values
+			local S = V.Size
+			local pos = m._pos
+			if not pos then
+				local vp = Camera.ViewportSize
+				if vp.X < 400 then vp = Vector2.new(1280, 720) end
+				pos = UDim2.fromOffset(vp.X - S - 14, math.floor(vp.Y * 0.4))
+			end
+			local map = New("Frame", { Name = "ZenithMinimap", Position = pos, Size = UDim2.fromOffset(S, S), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 1 - V.Opacity, BorderSizePixel = 0, ClipsDescendants = true, ZIndex = 2 }, ui.Gui)
+			New("UICorner", { CornerRadius = V.Shape == "Circle" and UDim.new(0.5, 0) or UDim.new(0, 6) }, map)
+			local stroke = New("UIStroke", { Thickness = 1.5, Transparency = 0.3 }, map)
+			Reg(stroke, "Color")
+			-- faint guides: a ring at half range and a cross through the middle
+			local ring = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(0.5, 0.5), BackgroundTransparency = 1, BorderSizePixel = 0 }, map)
+			New("UICorner", { CornerRadius = UDim.new(0.5, 0) }, ring)
+			New("UIStroke", { Thickness = 1, Color = Color3.fromRGB(90, 90, 108), Transparency = 0.6 }, ring)
+			New("Frame", { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromScale(0.5, 0), Size = UDim2.new(0, 1, 1, 0), BackgroundColor3 = Color3.fromRGB(90, 90, 108), BackgroundTransparency = 0.75, BorderSizePixel = 0 }, map)
+			New("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = Color3.fromRGB(90, 90, 108), BackgroundTransparency = 0.75, BorderSizePixel = 0 }, map)
+			m._north = New("TextLabel", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(14, 14), BackgroundTransparency = 1, Font = FONT_B, TextSize = 13, TextColor3 = C_LIGHT, Text = "N", ZIndex = 3 }, map)
+			local me = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(7, 7), BorderSizePixel = 0, ZIndex = 4 }, map)
+			New("UICorner", { CornerRadius = UDim.new(1, 0) }, me)
+			Reg(me, "BackgroundColor3")
+			m._head = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(2, 11), BackgroundColor3 = WHITE, BorderSizePixel = 0, ZIndex = 4 }, map)
+			m._map = map
+			m._pad = ui.DragPad(map, "Minimap", function() m._pos = map.Position end)
+		end
+		m._make()
+	end,
+	OnDisable = function(m)
+		if m._map then m._map:Destroy() end
+		m._map, m._pad, m._dots, m._north, m._head, m._make = nil, nil, nil, nil, nil, nil
+	end,
+	OnRender = function(m)
+		local map = m._map
+		local me = Root()
+		if not map or not me then return end
+		m._pad.Visible = ui.MenuOpen == true
+		local V = m.Values
+		local S, R = V.Size, V.Range
+		local half = S / 2
+		local square = V.Shape == "Square"
+		local rotate = V["Rotate With Camera"]
+		local cf = Camera.CFrame
+		local look = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+		look = look.Magnitude > 0.01 and look.Unit or Vector3.new(0, 0, -1)
+		local rt = Vector3.new(-look.Z, 0, look.X)
+		-- map x / y (screen axes, y down) for a world offset
+		local function project(rel)
+			if rotate then return rel:Dot(rt), -rel:Dot(look) end
+			return rel.X, rel.Z
+		end
+		local dsz = V["Dot Size"]
+		local reach = half - dsz / 2 - 2
+		local used = {}
+		local mp = me.Position
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LP and not (V["Team Check"] and ui.SameTeam(p)) then
+				local ch = p.Character
+				local root = ch and ch:FindFirstChild("HumanoidRootPart")
+				local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+				if root and hum and hum.Health > 0 then
+					local px, py = project(root.Position - mp)
+					local far = (square and math.max(math.abs(px), math.abs(py)) or math.sqrt(px * px + py * py))
+					local show = far <= R
+					if not show and V["Edge Dots"] and far > 0 then
+						px, py = px * R / far, py * R / far
+						show = true
+					end
+					if show then
+						local dot = m._dots[p]
+						if not dot or not dot.Parent then
+							dot = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0, ZIndex = 3 }, map)
+							New("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
+							m._dots[p] = dot
+						end
+						dot.Size = UDim2.fromOffset(dsz, dsz)
+						dot.Position = UDim2.fromOffset(half + px / R * reach, half + py / R * reach)
+						dot.BackgroundColor3 = ColorFor(p, V.Color)
+						dot.Visible = true
+						used[p] = true
+					end
+				end
+			end
+		end
+		for p, dot in pairs(m._dots) do
+			if not used[p] then
+				if p.Parent then dot.Visible = false else dot:Destroy(); m._dots[p] = nil end
+			end
+		end
+		-- the line out of your dot shows which way you face (always up when the map rotates with the camera)
+		local ang = rotate and 0 or math.atan2(look.X, -look.Z)
+		m._head.Position = UDim2.fromOffset(half + math.sin(ang) * 6, half - math.cos(ang) * 6)
+		m._head.Rotation = math.deg(ang)
+		-- north marker rides the edge of the map
+		local nx, ny = 0, -1
+		if rotate then nx, ny = project(Vector3.new(0, 0, -1)) end
+		if square then
+			local mx = math.max(math.abs(nx), math.abs(ny))
+			if mx > 0 then nx, ny = nx / mx, ny / mx end
+		end
+		m._north.Position = UDim2.fromOffset(half + nx * (half - 9), half + ny * (half - 9))
 	end }
 
 Module{ Name = "CamDistance", Category = "Render", Desc = "Removes the limit on how far you can zoom the camera in and out.",
@@ -2605,6 +2888,986 @@ function ui.WP.Refresh(m)
 	m.Values.Slot = ui.WP.Label(ui.WP.Sel(m))
 	Repaint(m)
 end
+----------------------------------------------------------------------
+-- Chat Commands: type ;fly / ;unfly (or /e ;fly to keep it out of chat). Every module in the client gets a command
+-- automatically, so nothing here is hand-picked: ;<module> turns it on, ;un<module> turns it off, ;toggle <module>
+-- flips it, ;<module> <number> sets its first slider, ;set <module> <setting> <value> sets anything.
+----------------------------------------------------------------------
+local function CmdKey(s) return (tostring(s):lower():gsub("[^%w]", "")) end
+
+-- find a module from what was typed: exact name first, then a prefix that only one module has
+function ui.FindModule(q)
+	q = CmdKey(q)
+	if q == "" then return nil end
+	local pre
+	for _, m in ipairs(Modules) do
+		local k = CmdKey(m.Name)
+		if k == q then return m end
+		if k:sub(1, #q) == q then
+			if pre == nil then pre = m else pre = false end
+		end
+	end
+	return pre or nil
+end
+
+function ui.FindPlayer(q)
+	q = tostring(q or ""):lower()
+	if q == "" then return nil end
+	local best
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LP then
+			local n, d = p.Name:lower(), p.DisplayName:lower()
+			if n == q or d == q then return p end
+			if not best and (n:sub(1, #q) == q or d:sub(1, #q) == q) then best = p end
+		end
+	end
+	return best
+end
+
+-- sets one setting of one module from text. Returns ok, message
+function ui.SetSetting(m, sname, raw)
+	local st
+	for _, s in ipairs(m.Settings or {}) do
+		if s.Type ~= "Header" and s.Name and CmdKey(s.Name) == CmdKey(sname) then st = s break end
+	end
+	if not st then return false, m.Name .. " has no setting called " .. tostring(sname) end
+	raw = tostring(raw or "")
+	local v
+	if st.Type == "Slider" then
+		v = tonumber(raw)
+		if not v then return false, st.Name .. " needs a number" end
+		local hi = math.max(st.Max, (ui.HighMax and ui.HighMax[m.Name .. "." .. st.Name]) or st.Max)
+		v = math.clamp(v, st.Min, hi)
+		if st.Step and st.Step > 0 then v = math.floor(v / st.Step + 0.5) * st.Step end
+		v = math.floor(v * 10000 + 0.5) / 10000
+	elseif st.Type == "Toggle" then
+		local r = raw:lower()
+		if r == "on" or r == "true" or r == "1" or r == "yes" then v = true
+		elseif r == "off" or r == "false" or r == "0" or r == "no" then v = false
+		else return false, st.Name .. ": use on or off" end
+	elseif st.Type == "Mode" then
+		local o = type(st.Options) == "function" and st.Options() or st.Options
+		for _, opt in ipairs(o) do
+			if CmdKey(opt) == CmdKey(raw) then v = opt break end
+		end
+		if v == nil then return false, st.Name .. " options: " .. table.concat(o, ", ") end
+	elseif st.Type == "Text" then
+		v = raw
+	else
+		return false, st.Name .. " can't be set from chat"
+	end
+	m.Values[st.Name] = v
+	if m.OnChanged then Safe(m.OnChanged, m, st.Name) end
+	Safe(Repaint, m)
+	return true, m.Name .. " " .. st.Name .. " = " .. tostring(v)
+end
+
+ui.Cmds = {}
+local Cmds = ui.Cmds
+local function Say(text, good) ui.Notify(text, good) end
+local function Cmd(names, usage, desc, fn)
+	local c = { usage = usage, desc = desc, fn = fn }
+	for n in names:gmatch("%S+") do Cmds[n] = c end
+	c.name = names:match("%S+")
+end
+
+Cmd("goto to tp", "goto <player>", "Teleports you to a player.", function(a)
+	local p = ui.FindPlayer(a[1])
+	if not p then return Say("No player matches '" .. tostring(a[1]) .. "'", false) end
+	local r, tr = Root(), p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+	if r and tr then
+		r.CFrame = tr.CFrame * CFrame.new(0, 0, 3)
+		Say("Teleported to " .. p.DisplayName)
+	end
+end)
+Cmd("view spectate", "view <player>", "Watches a player through the camera.", function(a)
+	local p = ui.FindPlayer(a[1])
+	if not p then return Say("No player matches '" .. tostring(a[1]) .. "'", false) end
+	local h = p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+	if h then Camera.CameraSubject = h; Say("Viewing " .. p.DisplayName) end
+end)
+Cmd("unview unspectate", "unview", "Puts the camera back on your character.", function()
+	local h = Hum()
+	if h then Camera.CameraSubject = h; Say("Camera reset") end
+end)
+Cmd("ws walkspeed", "ws <number>", "Sets your WalkSpeed.", function(a)
+	local h, n = Hum(), tonumber(a[1])
+	if h and n then h.WalkSpeed = n; Say("WalkSpeed " .. n) else Say("Usage: ws <number>", false) end
+end)
+Cmd("jp jumppower", "jp <number>", "Sets your JumpPower.", function(a)
+	local h, n = Hum(), tonumber(a[1])
+	if h and n then h.UseJumpPower = true; h.JumpPower = n; Say("JumpPower " .. n) else Say("Usage: jp <number>", false) end
+end)
+Cmd("hipheight hh", "hipheight <number>", "Sets your HipHeight.", function(a)
+	local h, n = Hum(), tonumber(a[1])
+	if h and n then h.HipHeight = n; Say("HipHeight " .. n) else Say("Usage: hipheight <number>", false) end
+end)
+Cmd("fov", "fov <number>", "Sets your field of view.", function(a)
+	local n = tonumber(a[1])
+	if n then Camera.FieldOfView = math.clamp(n, 1, 120); Say("FOV " .. Camera.FieldOfView) else Say("Usage: fov <number>", false) end
+end)
+Cmd("sit", "sit", "Makes your character sit.", function() local h = Hum() if h then h.Sit = true end end)
+Cmd("reset die", "reset", "Resets your character.", function() local h = Hum() if h then h.Health = 0 end end)
+Cmd("refresh re", "refresh", "Respawns you and puts you back where you were.", function()
+	local r, h = Root(), Hum()
+	if not (r and h) then return end
+	local cf = r.CFrame
+	h.Health = 0
+	task.spawn(function()
+		local c = LP.CharacterAdded:Wait()
+		local nr = c:WaitForChild("HumanoidRootPart", 5)
+		if nr then task.wait(0.15); nr.CFrame = cf end
+	end)
+end)
+Cmd("rejoin rj", "rejoin", "Rejoins this server.", function()
+	Say("Rejoining...")
+	local TP = game:GetService("TeleportService")
+	if #Players:GetPlayers() <= 1 then LP:Kick("\nRejoining...") task.wait() TP:Teleport(game.PlaceId, LP)
+	else TP:TeleportToPlaceInstance(game.PlaceId, game.JobId, LP) end
+end)
+Cmd("toggle t", "toggle <module>", "Flips a module on or off.", function(a)
+	local m = ui.FindModule(a[1])
+	if not m then return Say("No module matches '" .. tostring(a[1]) .. "'", false) end
+	if m.Passive then return Say(m.Name .. " has no on/off", false) end
+	ToggleModule(m)
+end)
+Cmd("set", "set <module> <setting> <value>", "Changes any setting of any module.", function(a)
+	local m = ui.FindModule(a[1])
+	if not m then return Say("No module matches '" .. tostring(a[1]) .. "'", false) end
+	if #a < 3 then return Say("Usage: set <module> <setting> <value>", false) end
+	local value = a[#a]
+	local sname = table.concat(a, " ", 2, #a - 1)
+	local ok, msg = ui.SetSetting(m, sname, value)
+	Say(msg, ok)
+end)
+Cmd("modules mods", "modules", "Lists every module you can use as a command.", function()
+	local names = {}
+	for _, m in ipairs(Modules) do names[#names + 1] = CmdKey(m.Name) end
+	Say("Modules: " .. table.concat(names, ", "))
+end)
+Cmd("cmds help commands", "cmds", "Lists the built-in commands.", function(a, m)
+	local names, seen = {}, {}
+	for _, c in pairs(Cmds) do
+		if not seen[c] then seen[c] = true; names[#names + 1] = c.usage end
+	end
+	table.sort(names)
+	local pf = m and m.Values.Prefix or ";"
+	Say("Commands (" .. pf .. "):\n" .. table.concat(names, "\n") .. "\n\nEvery module works as " .. pf .. "name and " .. pf .. "unname, e.g. " .. pf .. "fly, " .. pf .. "unfly, " .. pf .. "speed 40, " .. pf .. "fling bob. Try " .. pf .. "modules.")
+end)
+Cmd("prefix", "prefix <character>", "Changes the command prefix.", function(a, m)
+	local p = tostring(a[1] or ""):sub(1, 3)
+	if p == "" or p:match("%w") then return Say("Pick a symbol, like ; or !", false) end
+	m.Values.Prefix = p
+	Safe(Repaint, m)
+	Say("Prefix is now " .. p)
+end)
+
+-- runs one chat line. Returns true when it was a command
+function ui.RunCommand(text, m)
+	local pf = m.Values.Prefix
+	if type(pf) ~= "string" or pf == "" then pf = ";" end
+	text = tostring(text or ""):gsub("^%s+", "")
+	if text:lower():sub(1, 3) == "/e " then text = (text:sub(4):gsub("^%s+", "")) end
+	if text:sub(1, #pf) ~= pf then return false end
+	local words = {}
+	for w in text:sub(#pf + 1):gmatch("%S+") do words[#words + 1] = w end
+	local cmd = table.remove(words, 1)
+	if not cmd then return false end
+	cmd = cmd:lower()
+	local key = CmdKey(cmd)
+
+	-- a module with exactly this name wins, then the built-in commands, then un<module> and name prefixes
+	local mod = ui.FindModule(cmd)
+	local exact = mod and CmdKey(mod.Name) == key
+	if not exact then
+		local c = Cmds[cmd]
+		if c then Safe(c.fn, words, m) return true end
+		if key:sub(1, 2) == "un" and #key > 2 then
+			local um = ui.FindModule(key:sub(3))
+			if um then
+				if um.Passive then Say(um.Name .. " has no on/off", false)
+				elseif um.Action then Say(um.Name .. " is a one-shot module, use the plain command", false)
+				else SetEnabled(um, false) end
+				return true
+			end
+		end
+	end
+	if not mod then
+		if cmd:match("^%a+$") then Say("Unknown command '" .. cmd .. "'. Try " .. pf .. "cmds", false) end
+		return true
+	end
+
+	if #words >= 2 then
+		local ok, msg = ui.SetSetting(mod, table.concat(words, " ", 1, #words - 1), words[#words])
+		if not ok then Say(msg, false) return true end
+	elseif #words == 1 then
+		local w = words[1]
+		local n = tonumber(w)
+		if n then
+			local first
+			for _, s in ipairs(mod.Settings or {}) do if s.Type == "Slider" then first = s break end end
+			if first then ui.SetSetting(mod, first.Name, w) end
+		else
+			-- ";fling bob": a module with a Target setting takes a player name
+			local hasTarget = false
+			for _, s in ipairs(mod.Settings or {}) do if s.Name == "Target" then hasTarget = true end end
+			local p = hasTarget and ui.FindPlayer(w)
+			if p then
+				mod.Values.Target = p.Name
+				if mod.OnChanged then Safe(mod.OnChanged, mod, "Target") end
+				Safe(Repaint, mod)
+			end
+		end
+	end
+	if mod.Passive then
+		Say(mod.Name .. " has no on/off. Use " .. pf .. "set " .. CmdKey(mod.Name) .. " <setting> <value>", false)
+	elseif mod.Action then
+		ToggleModule(mod)
+	elseif not mod.Enabled then
+		SetEnabled(mod, true)
+	end
+	return true
+end
+
+Module{ Name = "ChatCommands", Category = "Utility", Desc = "Control the client from chat. Type ;fly to turn Fly on and ;unfly to turn it off. Every module works this way, plus extras like ;goto, ;view, ;ws, ;set and ;cmds. Start a message with /e to keep the command out of chat (/e ;fly).",
+	Settings = {
+		{ Name = "Prefix", Type = "Text", Placeholder = ";", Default = ";", Desc = "What a command starts with. Also changeable from chat with the prefix command." },
+	},
+	OnEnable = function(m)
+		local lastText, lastAt = "", 0
+		local function handle(text)
+			text = tostring(text or "")
+			-- the same line can arrive from more than one chat system, run it once
+			if text == lastText and os.clock() - lastAt < 0.6 then return end
+			lastText, lastAt = text, os.clock()
+			ui.RunCommand(text, m)
+		end
+		Hook(m, LP.Chatted, handle)
+		local TCS = game:GetService("TextChatService")
+		pcall(function()
+			Hook(m, TCS.SendingMessage, function(msg) handle(msg.Text) end)
+		end)
+		pcall(function()
+			Hook(m, TCS.MessageReceived, function(msg)
+				local src = msg.TextSource
+				if src and src.UserId == LP.UserId then handle(msg.Text) end
+			end)
+		end)
+		-- "/e ;fly" never reaches chat as a message under the new chat, it goes to the /e command instead
+		pcall(function()
+			local holder = TCS:FindFirstChild("TextChatCommands")
+			if holder then
+				for _, c in ipairs(holder:GetChildren()) do
+					if c:IsA("TextChatCommand") and (c.PrimaryAlias == "/e" or c.SecondaryAlias == "/e" or c.PrimaryAlias == "/emote" or c.SecondaryAlias == "/emote") then
+						Hook(m, c.Triggered, function(src, text)
+							if src == nil or src.UserId == LP.UserId then handle(text) end
+						end)
+					end
+				end
+			end
+		end)
+		Say("Chat commands on. Type " .. (m.Values.Prefix ~= "" and m.Values.Prefix or ";") .. "cmds", true)
+	end,
+}
+
+
+----------------------------------------------------------------------
+-- Zenith Executor: a small code editor window. Line numbers, Luau syntax colors, auto-closing brackets and quotes,
+-- auto "end", autocomplete, Run / Clear / Save / Load. A tab on the left edge of the screen opens and closes it.
+----------------------------------------------------------------------
+ui.Ed = {}
+do
+	local Ed = ui.Ed
+	local TextService = game:GetService("TextService")
+	local DIR = "Zenith/Scripts"
+
+	Ed.Control, Ed.Decl, Ed.Const, Ed.Funcs, Ed.Objs, Ed.Words = {}, {}, {}, {}, {}, {}
+	local function list(tbl, s) for w in s:gmatch("%S+") do tbl[w] = true end end
+	list(Ed.Control, "if then else elseif end for while do repeat until return break continue in")
+	list(Ed.Decl, "local function and or not")
+	list(Ed.Const, "true false nil self")
+	list(Ed.Funcs, "print warn error assert pcall xpcall select pairs ipairs next tostring tonumber type typeof setmetatable getmetatable rawget rawset rawequal rawlen unpack require loadstring spawn delay wait tick time newproxy getfenv setfenv")
+	list(Ed.Objs, "game workspace script Instance Vector3 Vector2 CFrame Color3 UDim2 UDim Enum Random TweenInfo Ray Rect Region3 BrickColor NumberRange NumberSequence ColorSequence RaycastParams OverlapParams table string math os coroutine bit32 utf8 buffer debug task shared _G _VERSION")
+
+	-- what autocomplete offers: global names, and members after a dot or colon
+	Ed.Globals = {}
+	for _, t in ipairs({ Ed.Control, Ed.Decl, Ed.Const, Ed.Funcs, Ed.Objs }) do
+		for w in pairs(t) do Ed.Globals[#Ed.Globals + 1] = w end
+	end
+	for _, w in ipairs({ "function", "typeof", "export", "type" }) do Ed.Globals[#Ed.Globals + 1] = w end
+	table.sort(Ed.Globals)
+	Ed.Members = {
+		table = "insert remove find sort concat unpack clear clone create freeze isfrozen move pack getn",
+		string = "format sub gsub gmatch match find len lower upper rep reverse byte char split",
+		math = "floor ceil round abs sqrt sin cos tan asin acos atan atan2 clamp min max random randomseed huge pi sign noise log exp deg rad fmod modf",
+		task = "wait spawn delay defer cancel desynchronize synchronize",
+		os = "time clock date difftime",
+		coroutine = "create resume yield wrap status running isyieldable close",
+		Instance = "new",
+		Vector3 = "new zero one xAxis yAxis zAxis FromNormalId",
+		Vector2 = "new zero one xAxis yAxis",
+		CFrame = "new Angles lookAt fromEulerAnglesXYZ fromEulerAnglesYXZ fromAxisAngle fromMatrix identity",
+		Color3 = "new fromRGB fromHSV fromHex",
+		UDim2 = "new fromOffset fromScale",
+		UDim = "new",
+		Enum = "KeyCode Material PartType EasingStyle EasingDirection HumanoidStateType UserInputType RaycastFilterType",
+		TweenInfo = "new",
+		BrickColor = "new random Red Blue Green White Black",
+		game = "GetService FindFirstChild WaitForChild Players Workspace Lighting ReplicatedStorage PlaceId JobId HttpGet",
+		workspace = "CurrentCamera Gravity FindFirstChild GetChildren Raycast Terrain",
+	}
+	Ed.Methods = "GetService FindFirstChild FindFirstChildOfClass FindFirstChildWhichIsA FindFirstAncestor WaitForChild GetChildren GetDescendants Destroy Clone IsA IsDescendantOf ClearAllChildren SetAttribute GetAttribute Connect Once Wait Disconnect Fire FireServer InvokeServer Move MoveTo ChangeState GetState LoadAnimation Play Stop Kick GetPlayers GetMouse GetFullName GetPropertyChangedSignal IsKeyDown PointToObjectSpace ToWorldSpace ToObjectSpace Lerp Magnitude Unit Dot Cross"
+	Ed.Props = "Parent Name Position CFrame Size Color Transparency Anchored CanCollide Material Text Visible Value Health WalkSpeed JumpPower Character Humanoid HumanoidRootPart LocalPlayer UserId DisplayName Team"
+
+	local Pairs = { ["("] = ")", ["["] = "]", ["{"] = "}", ['"'] = '"', ["'"] = "'" }
+	local Closers = { [")"] = true, ["]"] = true, ["}"] = true, ['"'] = true, ["'"] = true }
+	local EscMap = { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;", ['"'] = "&quot;", ["'"] = "&apos;" }
+	local function Esc(s) return (s:gsub("[&<>\"']", EscMap)) end
+
+	-- colors (VS Code dark)
+	local COL = { Comment = "6A9955", Str = "CE9178", Num = "B5CEA8", Ctrl = "C586C0", Decl = "569CD6", Func = "DCDCAA", Obj = "4EC9B0", Prop = "9CDCFE" }
+	local function Span(buf, col, s) buf[#buf + 1] = '<font color="#' .. col .. '">' .. Esc(s) .. "</font>" end
+
+	function Ed.Highlight(src)
+		local buf, i, n = {}, 1, #src
+		local prevWord, prevSym = "", ""
+		while i <= n do
+			local c = src:sub(i, i)
+			if c == "-" and src:sub(i + 1, i + 1) == "-" then
+				local eq = src:match("^%-%-%[(=*)%[", i)
+				local e
+				if eq then
+					local _, e2 = src:find("]" .. eq .. "]", i, true)
+					e = e2 or n
+				else
+					e = (src:find("\n", i, true) or (n + 1)) - 1
+				end
+				Span(buf, COL.Comment, src:sub(i, e)); i = e + 1
+			elseif c == '"' or c == "'" then
+				local j = i + 1
+				while j <= n do
+					local d = src:sub(j, j)
+					if d == "\\" then j += 2
+					elseif d == c or d == "\n" then break
+					else j += 1 end
+				end
+				local e
+				if j <= n and src:sub(j, j) == c then e = j else e = math.min(j - 1, n) end
+				Span(buf, COL.Str, src:sub(i, e)); i = e + 1
+			elseif c == "[" and src:match("^%[=*%[", i) then
+				local eq = src:match("^%[(=*)%[", i)
+				local _, e2 = src:find("]" .. eq .. "]", i, true)
+				local e = e2 or n
+				Span(buf, COL.Str, src:sub(i, e)); i = e + 1
+			elseif c:match("%d") or (c == "." and src:sub(i + 1, i + 1):match("%d")) then
+				local num = src:match("^0[xX]%x+", i) or src:match("^%d*%.?%d+[eE][%+%-]?%d+", i) or src:match("^%d*%.?%d*", i)
+				if not num or num == "" then num = c end
+				Span(buf, COL.Num, num); i += #num; prevSym = ""
+			elseif c:match("[%a_]") then
+				local w = src:match("^[%a_][%w_]*", i)
+				local nextc = src:match("^[ \t]*(.)", i + #w)
+				local col
+				if prevSym == "." or prevSym == ":" then
+					col = (nextc == "(") and COL.Func or COL.Prop
+				elseif Ed.Control[w] then col = COL.Ctrl
+				elseif Ed.Decl[w] or Ed.Const[w] then col = COL.Decl
+				elseif prevWord == "function" then col = COL.Func
+				elseif Ed.Funcs[w] then col = COL.Func
+				elseif Ed.Objs[w] then col = COL.Obj
+				elseif nextc == "(" then col = COL.Func end
+				if col then Span(buf, col, w) else buf[#buf + 1] = w end
+				prevWord, prevSym = w, ""
+				i += #w
+			elseif c:match("%s") then
+				local ws = src:match("^%s+", i)
+				buf[#buf + 1] = ws; i += #ws
+			elseif c == "." and src:sub(i + 1, i + 1) == "." then
+				local dots = src:match("^%.+", i)
+				buf[#buf + 1] = dots; i += #dots; prevSym = ""
+			else
+				buf[#buf + 1] = Esc(c)
+				prevSym = c
+				i += 1
+			end
+		end
+		return table.concat(buf)
+	end
+
+	-- how many blocks (function, if, do, repeat) in the text are still waiting for their end
+	local function Strip(s)
+		s = s:gsub("%-%-%[(=*)%[.-%]%1%]", " ")
+		s = s:gsub("%[(=*)%[.-%]%1%]", '""')
+		s = s:gsub("%-%-[^\n]*", " ")
+		s = s:gsub('"[^"\n]*"', '""')
+		s = s:gsub("'[^'\n]*'", "''")
+		return s
+	end
+	function Ed.Unclosed(src)
+		src = Strip(src)
+		local n = 0
+		for w in src:gmatch("[%a_][%w_]*") do
+			if w == "function" or w == "if" or w == "do" or w == "repeat" then n += 1
+			elseif w == "end" or w == "until" then n -= 1 end
+		end
+		return n
+	end
+	-- what the line you just finished opens: "end" / "until " need a closer, "" only indents
+	function Ed.Opens(t)
+		if t:find("%f[%w_]function%f[%W]") and t:sub(-1) == ")" then return "end" end
+		if t:match("^elseif%f[%W]") and t:match("%f[%w_]then$") then return "" end
+		if t:match("%f[%w_]then$") or t:match("%f[%w_]do$") then return "end" end
+		if t:match("%f[%w_]repeat$") then return "until " end
+		if t:match("%f[%w_]else$") then return "" end
+		return nil
+	end
+
+	function Ed.Clean(n)
+		n = tostring(n or ""):gsub("[^%w _%-%.]", "")
+		n = n:gsub("^[%s%.]+", ""):gsub("%s+$", "")
+		if n == "" then n = "script" end
+		local e = n:match("%.(%w+)$")
+		e = e and e:lower()
+		if e ~= "txt" and e ~= "lua" and e ~= "luau" then n = n .. ".lua" end
+		return n
+	end
+	function Ed.HasFs()
+		return type(writefile) == "function" and type(readfile) == "function" and type(listfiles) == "function" and type(isfolder) == "function" and type(makefolder) == "function"
+	end
+	function Ed.EnsureDir()
+		if not isfolder("Zenith") then makefolder("Zenith") end
+		if not isfolder(DIR) then makefolder(DIR) end
+	end
+	Ed.DIR = DIR
+	Ed.TextService = TextService
+	Ed.Pairs, Ed.Closers = Pairs, Closers
+end
+
+Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script editor window with line numbers, syntax colors, auto-closing brackets and quotes, auto end, autocomplete and Run / Clear / Save / Load. Use the little tab on the left of your screen to open and close it. Ctrl+Enter runs the script.",
+	Settings = {
+		Slider("Text Size", 10, 24, 1, 14, "Size of the code."),
+		Toggle("Syntax Colors", true, "Colors keywords, strings, numbers and comments."),
+		Toggle("Auto Pairs", true, "Closes brackets and quotes for you, and adds end after function, if, for and while lines."),
+		Toggle("Autocomplete", true, "Suggests names while you type. Tab or Enter picks one, Up and Down move through them."),
+	},
+	OnChanged = function(m, name) if m._restyle then m._restyle(name) end end,
+	OnEnable = function(m)
+		local Ed, V = ui.Ed, m.Values
+		local Closers = Ed.Closers
+		local FONTC = Enum.Font.Code
+		local BG, BAR, GUT = Color3.fromRGB(30, 30, 30), Color3.fromRGB(37, 37, 38), Color3.fromRGB(133, 133, 133)
+		local W, H, TITLE, TOOL, STAT, GW = 700, 440, 28, 32, 22, 46
+		local vp = Camera.ViewportSize
+		if vp.X < 400 then vp = Vector2.new(1280, 720) end
+		W, H = math.min(W, vp.X - 40), math.min(H, vp.Y - 40)
+		local EDY, EDH = TITLE + TOOL, H - TITLE - TOOL - STAT
+
+		local win = New("Frame", { Name = "ZenithExecutor", Position = m._pos or UDim2.fromOffset(math.floor((vp.X - W) / 2), math.floor((vp.Y - H) / 2)), Size = UDim2.fromOffset(W, H), BackgroundColor3 = BG, BorderSizePixel = 0, ClipsDescendants = true, ZIndex = 10 }, ui.Gui)
+		New("UICorner", { CornerRadius = UDim.new(0, 6) }, win)
+		m._win = win
+
+		-- title bar (drag it to move the window)
+		local title = New("Frame", { Size = UDim2.new(1, 0, 0, TITLE), BackgroundColor3 = BAR, BorderSizePixel = 0 }, win)
+		local acc = New("Frame", { Position = UDim2.new(0, 0, 1, -2), Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0 }, title)
+		Reg(acc, "BackgroundColor3")
+		New("TextLabel", { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -50, 1, 0), BackgroundTransparency = 1, Text = "Zenith Executor", Font = FONT_B, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left }, title)
+		title.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				ui.BeginDrag(win, i, function() m._pos = win.Position end)
+			end
+		end)
+		local closeB = New("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -4, 0, 2), Size = UDim2.fromOffset(24, 22), BackgroundTransparency = 1, Text = "X", Font = FONT_B, TextSize = 13, TextColor3 = C_LIGHT }, title)
+
+		-- side tab
+		local tab = New("TextButton", { Name = "ZenithExecutorTab", AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(18, 70), BackgroundColor3 = BAR, BorderSizePixel = 0, Text = "<", Font = FONT_B, TextSize = 14, TextColor3 = WHITE, ZIndex = 11, AutoButtonColor = true }, ui.Gui)
+		New("UICorner", { CornerRadius = UDim.new(0, 6) }, tab)
+		local tabLine = New("Frame", { Size = UDim2.new(0, 2, 1, 0), BorderSizePixel = 0 }, tab)
+		Reg(tabLine, "BackgroundColor3")
+		m._tab = tab
+		local function setOpen(open)
+			win.Visible = open
+			tab.Text = open and "<" or ">"
+		end
+		tab.MouseButton1Click:Connect(function() setOpen(not win.Visible) end)
+		closeB.MouseButton1Click:Connect(function() setOpen(false) end)
+
+		-- toolbar
+		local tool = New("Frame", { Position = UDim2.fromOffset(0, TITLE), Size = UDim2.new(1, 0, 0, TOOL), BackgroundColor3 = BAR, BorderSizePixel = 0 }, win)
+		local function btn(text, x, w, cb, accent)
+			local b = New("TextButton", { Position = UDim2.fromOffset(x, 4), Size = UDim2.fromOffset(w, 24), BackgroundColor3 = Color3.fromRGB(58, 58, 62), BorderSizePixel = 0, Text = text, Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, tool)
+			New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+			if accent then Reg(b, "BackgroundColor3") end
+			b.MouseButton1Click:Connect(cb)
+			return b
+		end
+		local nameBox = New("TextBox", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 4), Size = UDim2.fromOffset(170, 24), BackgroundColor3 = BG, BorderSizePixel = 0, ClearTextOnFocus = false, Font = FONT, TextSize = 12, TextColor3 = WHITE, PlaceholderText = "script name", PlaceholderColor3 = C_DIM, Text = m._name or "", TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true }, tool)
+		New("UICorner", { CornerRadius = UDim.new(0, 4) }, nameBox)
+		New("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }, nameBox)
+		nameBox.FocusLost:Connect(function() m._name = nameBox.Text end)
+
+		-- editor
+		local edit = New("Frame", { Position = UDim2.fromOffset(0, EDY), Size = UDim2.new(1, 0, 0, EDH), BackgroundColor3 = BG, BorderSizePixel = 0, ClipsDescendants = true }, win)
+		local gutter = New("Frame", { Size = UDim2.new(0, GW, 1, 0), BackgroundColor3 = BG, BorderSizePixel = 0, ClipsDescendants = true }, edit)
+		local gutLbl = New("TextLabel", { Position = UDim2.fromOffset(0, 2), Size = UDim2.new(1, -8, 0, 20), BackgroundTransparency = 1, Font = FONTC, TextSize = 14, TextColor3 = GUT, TextXAlignment = Enum.TextXAlignment.Right, TextYAlignment = Enum.TextYAlignment.Top, Text = "1" }, gutter)
+		local scroll = New("ScrollingFrame", { Position = UDim2.fromOffset(GW, 0), Size = UDim2.new(1, -GW, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 8, ScrollBarImageColor3 = Color3.fromRGB(90, 90, 96), CanvasSize = UDim2.fromOffset(0, 0), ScrollingDirection = Enum.ScrollingDirection.XY, ElasticBehavior = Enum.ElasticBehavior.Never }, edit)
+		local box = New("TextBox", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, MultiLine = true, ClearTextOnFocus = false, TextWrapped = false, Font = FONTC, TextSize = 14, TextColor3 = Color3.fromRGB(212, 212, 212), TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 1 }, scroll)
+		-- the colored copy of the text is drawn on top of the real box
+		local hl = New("TextLabel", { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(100, 100), BackgroundTransparency = 1, RichText = true, TextWrapped = false, Font = FONTC, TextSize = 14, TextColor3 = Color3.fromRGB(212, 212, 212), TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "", ZIndex = 2, Active = false }, scroll)
+
+		-- status bar
+		local stat = New("Frame", { Position = UDim2.new(0, 0, 1, -STAT), Size = UDim2.new(1, 0, 0, STAT), BorderSizePixel = 0 }, win)
+		Reg(stat, "BackgroundColor3")
+		local statL = New("TextLabel", { Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -170, 1, 0), BackgroundTransparency = 1, Text = "Ready", Font = FONT, TextSize = 12, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, stat)
+		local posL = New("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 0), Size = UDim2.fromOffset(160, STAT), BackgroundTransparency = 1, Text = "Ln 1, Col 1", Font = FONT, TextSize = 12, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Right }, stat)
+		local function Status(text, good)
+			statL.Text = text
+			statL.TextColor3 = good == false and Color3.fromRGB(255, 205, 205) or WHITE
+		end
+
+		-- metrics of one character, so the cursor and popup can be placed
+		local charW, lineH = 8, 16
+		local function measure()
+			local ts = V["Text Size"]
+			local sz = Ed.TextService:GetTextSize("A", ts, FONTC, Vector2.new(10000, 10000))
+			charW, lineH = sz.X, sz.Y
+			if lineH < 4 then charW, lineH = ts * 0.55, ts + 2 end
+		end
+
+		local busy, prevText = false, ""
+		local popup = New("Frame", { Visible = false, Size = UDim2.fromOffset(190, 20), BackgroundColor3 = Color3.fromRGB(37, 37, 38), BorderSizePixel = 0, ZIndex = 5 }, edit)
+		New("UICorner", { CornerRadius = UDim.new(0, 4) }, popup)
+		New("UIStroke", { Color = Color3.fromRGB(70, 70, 76), Thickness = 1 }, popup)
+		New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, popup)
+		local sugg, sel, suggKey, quietAt = {}, 1, "", 0
+
+		local queueRefresh
+		local function setText(text, cursor)
+			busy = true
+			box.Text = text
+			box.CursorPosition = math.clamp(cursor, 1, #text + 1)
+			prevText = text
+			busy = false
+			if queueRefresh then queueRefresh() end
+		end
+		local function hidePopup() popup.Visible = false; sugg = {}; suggKey = "" end
+
+		-- the word being typed, plus what comes before it ("math." gives sep "." and base "math")
+		local function currentWord()
+			local cur = box.CursorPosition
+			if cur < 1 then return nil end
+			local before = box.Text:sub(1, cur - 1)
+			local w = before:match("[%a_][%w_]*$")
+			if not w then return nil end
+			local pre = before:sub(1, #before - #w)
+			local sep = pre:match("([%.:])$")
+			local base = sep and pre:sub(1, -2):match("([%a_][%w_]*)$") or nil
+			return w, sep, base
+		end
+
+		local function cursorLC()
+			local cur = box.CursorPosition
+			if cur < 1 then return nil end
+			local before = box.Text:sub(1, cur - 1)
+			local _, nl = before:gsub("\n", "")
+			local lastNL = before:match(".*()\n") or 0
+			return nl, #before - lastNL
+		end
+
+		local function fit()
+			local tb = box.TextBounds
+			local vw, vh = scroll.AbsoluteSize.X, scroll.AbsoluteSize.Y
+			local w, h = math.max(tb.X + 40, vw - 14), math.max(tb.Y + 30, vh - 4)
+			box.Size = UDim2.fromOffset(w, h)
+			hl.Size = box.Size
+			scroll.CanvasSize = UDim2.fromOffset(w + 8, h + 4)
+		end
+
+		local function reveal()
+			local l, c = cursorLC()
+			if not l then return end
+			local x, y = c * charW + 4, l * lineH + 2
+			local pos = scroll.CanvasPosition
+			local vw, vh = scroll.AbsoluteSize.X, scroll.AbsoluteSize.Y
+			local nx, ny = pos.X, pos.Y
+			if y < ny then ny = y elseif y + lineH + 10 > ny + vh then ny = y + lineH + 10 - vh end
+			if x < nx then nx = math.max(0, x - 24) elseif x + 36 > nx + vw then nx = x + 36 - vw end
+			if nx ~= pos.X or ny ~= pos.Y then scroll.CanvasPosition = Vector2.new(math.max(0, nx), math.max(0, ny)) end
+		end
+
+		local function gather(word, sep, base)
+			local out, seen = {}, {}
+			local lw = word:lower()
+			local function add(s, weight)
+				if seen[s] then return end
+				if s:lower():sub(1, #lw) == lw then
+					seen[s] = true
+					out[#out + 1] = { s = s, w = weight }
+				end
+			end
+			if sep then
+				if base and Ed.Members[base] then for w in Ed.Members[base]:gmatch("%S+") do add(w, 0) end end
+				if sep == ":" then for w in Ed.Methods:gmatch("%S+") do add(w, 1) end
+				else for w in Ed.Props:gmatch("%S+") do add(w, 1) end end
+			else
+				for _, w in ipairs(Ed.Globals) do add(w, 1) end
+				local n = 0
+				for w in box.Text:gmatch("[%a_][%w_]*") do
+					if #w >= 3 and w ~= word then
+						add(w, 2)
+						n += 1
+						if n > 400 then break end
+					end
+				end
+			end
+			table.sort(out, function(a, b)
+				if a.w ~= b.w then return a.w < b.w end
+				if #a.s ~= #b.s then return #a.s < #b.s end
+				return a.s < b.s
+			end)
+			local r = {}
+			for i = 1, math.min(8, #out) do r[i] = out[i].s end
+			return r
+		end
+
+		local function accept(s)
+			local w = currentWord()
+			if not w then return hidePopup() end
+			local cur, text = box.CursorPosition, box.Text
+			quietAt = os.clock()
+			setText(text:sub(1, cur - 1 - #w) .. s .. text:sub(cur), cur - #w + #s)
+			hidePopup()
+		end
+
+		local function drawPopup()
+			for _, c in ipairs(popup:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+			for i, s in ipairs(sugg) do
+				local b = New("TextButton", { Size = UDim2.new(1, 0, 0, 20), BackgroundColor3 = i == sel and Color3.fromRGB(4, 57, 94) or Color3.fromRGB(37, 37, 38), BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. s, Font = FONTC, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = i, ZIndex = 6 }, popup)
+				b.MouseButton1Down:Connect(function()
+					accept(s)
+					task.defer(function() box:CaptureFocus() end)
+				end)
+			end
+			popup.Size = UDim2.fromOffset(190, #sugg * 20)
+		end
+
+		local function updatePopup()
+			if not V.Autocomplete or not box:IsFocused() or os.clock() - quietAt < 0.25 then return hidePopup() end
+			local w, sep, base = currentWord()
+			if not w or (#w < 2 and not sep) then return hidePopup() end
+			local list = gather(w, sep, base)
+			if #list == 0 or (#list == 1 and list[1] == w) then return hidePopup() end
+			local key = table.concat(list, ",")
+			if key ~= suggKey then sugg, sel, suggKey = list, 1, key end
+			local l, c = cursorLC()
+			local cp = scroll.CanvasPosition
+			local x = GW + 4 + c * charW - cp.X
+			local y = (l + 1) * lineH + 4 - cp.Y
+			local h = #sugg * 20
+			if y + h > EDH then y = y - lineH - h - 4 end
+			x = math.clamp(x, GW, math.max(GW, W - 200))
+			popup.Position = UDim2.fromOffset(x, math.max(0, y))
+			drawPopup()
+			popup.Visible = true
+		end
+
+		local refreshQueued = false
+		local function refresh()
+			local src = box.Text
+			local colored = false
+			if V["Syntax Colors"] and #src < 60000 then
+				local ok, rich = pcall(Ed.Highlight, src)
+				if ok then hl.Text = rich; colored = true end
+			end
+			hl.Visible = colored
+			local _, nl = src:gsub("\n", "")
+			local lines = nl + 1
+			local nums = table.create(lines)
+			for i = 1, lines do nums[i] = i end
+			gutLbl.Text = table.concat(nums, "\n")
+			gutLbl.Size = UDim2.new(1, -8, 0, lines * lineH + 4)
+			fit()
+			local l, c = cursorLC()
+			posL.Text = l and ("Ln " .. (l + 1) .. ", Col " .. (c + 1) .. "   " .. lines .. " lines") or (lines .. " lines")
+			reveal()
+			updatePopup()
+		end
+		queueRefresh = function()
+			if #box.Text < 4000 then return refresh() end
+			if refreshQueued then return end
+			refreshQueued = true
+			task.delay(0.08, function() refreshQueued = false; if box.Parent then refresh() end end)
+		end
+
+		-- ---- typing helpers --------------------------------------------------------------------------------------
+		local function typed(new, cur, ch)
+			local nxt, prv = new:sub(cur, cur), new:sub(cur - 2, cur - 2)
+			if ch == "\t" then
+				if #sugg > 0 and popup.Visible then
+					setText(new:sub(1, cur - 2) .. new:sub(cur), cur - 1)
+					accept(sugg[sel])
+				else
+					setText(new:sub(1, cur - 2) .. "    " .. new:sub(cur), cur + 3)
+				end
+				return true
+			end
+			if ch == "\n" then
+				if UIS:IsKeyDown(Enum.KeyCode.LeftControl) or UIS:IsKeyDown(Enum.KeyCode.RightControl) then
+					setText(new:sub(1, cur - 2) .. new:sub(cur), cur - 1)
+					m._run()
+					return true
+				end
+				if #sugg > 0 and popup.Visible then
+					setText(new:sub(1, cur - 2) .. new:sub(cur), cur - 1)
+					accept(sugg[sel])
+					return true
+				end
+				local before = new:sub(1, cur - 2)
+				local lineStart = before:match(".*\n()") or 1
+				local linePre = before:sub(lineStart)
+				local indent = linePre:match("^ *")
+				local trimmed = (linePre:gsub("%s+$", ""))
+				local restEnd = new:find("\n", cur, true)
+				local rest = new:sub(cur, (restEnd or (#new + 1)) - 1)
+				local after = new:sub(restEnd or (#new + 1))
+				local last = trimmed:sub(-1)
+				local add = V["Auto Pairs"] and Ed.Opens(trimmed) or nil
+				local deeper = add ~= nil or last == "{" or last == "(" or last == "["
+				local inner = indent .. (deeper and "    " or "")
+				if add == "end" or add == "until " then
+					if Ed.Unclosed(new:sub(1, cur - 2) .. new:sub(cur)) > 0 then
+						-- anything after the cursor on this line (like the ) of a Connect call) goes after the end
+						local text = new:sub(1, cur - 1) .. inner .. "\n" .. indent .. add .. rest .. after
+						setText(text, cur + #inner)
+						return true
+					end
+				end
+				local closer = ({ ["{"] = "}", ["("] = ")", ["["] = "]" })[last]
+				if V["Auto Pairs"] and closer and rest:sub(1, 1) == closer then
+					setText(new:sub(1, cur - 1) .. inner .. "\n" .. indent .. new:sub(cur), cur + #inner)
+				else
+					setText(new:sub(1, cur - 1) .. inner .. new:sub(cur), cur + #inner)
+				end
+				return true
+			end
+			if not V["Auto Pairs"] then return false end
+			if Closers[ch] and nxt == ch then
+				-- typing a closer over the one that is already there
+				setText(new:sub(1, cur - 1) .. new:sub(cur + 1), cur)
+				return true
+			end
+			local close = Ed.Pairs[ch]
+			if close then
+				if (ch == '"' or ch == "'") and (prv:match("[%w_]") or nxt:match("[%w_]")) then return false end
+				if close ~= ch and not (nxt == "" or nxt:match("[%s%)%]}%,;\"']")) then return false end
+				setText(new:sub(1, cur - 1) .. close .. new:sub(cur), cur)
+				return true
+			end
+			return false
+		end
+
+		local function edit1()
+			local new, cur = box.Text, box.CursorPosition
+			local prev = prevText
+			if cur < 1 then return false end
+			local dl = #new - #prev
+			if dl == 1 then
+				if new:sub(1, cur - 2) .. new:sub(cur) ~= prev then return false end
+				return typed(new, cur, new:sub(cur - 1, cur - 1))
+			elseif dl == -1 and V["Auto Pairs"] then
+				-- backspace on an opener that has its closer right behind it removes both
+				local del, nx = prev:sub(cur, cur), new:sub(cur, cur)
+				if Ed.Pairs[del] and Ed.Pairs[del] == nx and prev:sub(1, cur - 1) .. prev:sub(cur + 1) == new then
+					setText(new:sub(1, cur - 1) .. new:sub(cur + 1), cur)
+					return true
+				end
+			end
+			return false
+		end
+
+		box:GetPropertyChangedSignal("Text"):Connect(function()
+			if busy then return end
+			local new = box.Text
+			if new ~= prevText then
+				if new:find("\r", 1, true) then setText((new:gsub("\r", "")), box.CursorPosition) end
+				if not edit1() then prevText = box.Text end
+			end
+			queueRefresh()
+		end)
+		box:GetPropertyChangedSignal("TextBounds"):Connect(fit)
+		box:GetPropertyChangedSignal("CursorPosition"):Connect(function()
+			local c = box.CursorPosition
+			if c < 1 then return end
+			reveal()
+			updatePopup()
+			local l, col = cursorLC()
+			posL.Text = "Ln " .. (l + 1) .. ", Col " .. (col + 1)
+		end)
+		box.FocusLost:Connect(function() task.delay(0.12, function() if not box:IsFocused() then hidePopup() end end) end)
+		scroll:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+			gutLbl.Position = UDim2.fromOffset(0, 2 - scroll.CanvasPosition.Y)
+			if popup.Visible then updatePopup() end
+		end)
+
+		Hook(m, UIS.InputBegan, function(i)
+			if not box:IsFocused() then return end
+			if i.KeyCode == Enum.KeyCode.Escape then hidePopup() return end
+			if popup.Visible and #sugg > 0 and (i.KeyCode == Enum.KeyCode.Up or i.KeyCode == Enum.KeyCode.Down) then
+				local keep = box.CursorPosition
+				sel = i.KeyCode == Enum.KeyCode.Down and (sel % #sugg) + 1 or ((sel - 2) % #sugg) + 1
+				drawPopup()
+				-- the arrow key also moved the caret; put it back
+				task.spawn(function()
+					RunService.RenderStepped:Wait()
+					if box:IsFocused() then box.CursorPosition = keep end
+				end)
+			end
+		end)
+
+		-- ---- buttons ---------------------------------------------------------------------------------------------
+		function m._run()
+			local src = box.Text
+			if src:match("^%s*$") then return Status("Nothing to run", false) end
+			if type(loadstring) ~= "function" then
+				Status("This executor has no loadstring", false)
+				return ui.Notify("This executor has no loadstring, so scripts can't be run here", false)
+			end
+			local fn, err = loadstring(src)
+			if not fn then
+				Status("Error: " .. tostring(err), false)
+				return ui.Notify("Script error: " .. tostring(err), false)
+			end
+			Status("Running...")
+			task.spawn(function()
+				local t0 = os.clock()
+				local ok, e = pcall(fn)
+				if ok then Status(("Finished in %.1f ms"):format((os.clock() - t0) * 1000))
+				else
+					Status("Runtime error: " .. tostring(e), false)
+					warn("[Zenith Executor] " .. tostring(e))
+				end
+			end)
+		end
+
+		local function loadText(text, label)
+			text = tostring(text):gsub("\r", "")
+			setText(text, 1)
+			box.CursorPosition = 1
+			scroll.CanvasPosition = Vector2.zero
+			queueRefresh()
+			Status("Loaded " .. label)
+		end
+
+		local loadPanel, loadList, loadPath
+		local function fillList()
+			for _, c in ipairs(loadList:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+			local files = {}
+			pcall(function() Ed.EnsureDir() files = listfiles(Ed.DIR) end)
+			table.sort(files)
+			local n = 0
+			for _, p in ipairs(files) do
+				local fname = tostring(p):match("([^/\\]+)$") or tostring(p)
+				local e = (fname:match("%.(%w+)$") or ""):lower()
+				if e == "txt" or e == "lua" or e == "luau" then
+					n += 1
+					local b = New("TextButton", { Size = UDim2.new(1, -8, 0, 24), BackgroundColor3 = Color3.fromRGB(45, 45, 48), BorderSizePixel = 0, Text = "  " .. fname, Font = FONT, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = n }, loadList)
+					New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+					b.MouseButton1Click:Connect(function()
+						local ok, data = pcall(readfile, p)
+						if ok then loadText(data, fname); nameBox.Text = fname; m._name = fname; loadPanel.Visible = false
+						else Status("Could not read " .. fname, false) end
+					end)
+				end
+			end
+			if n == 0 then
+				New("TextLabel", { Size = UDim2.new(1, -8, 0, 40), BackgroundTransparency = 1, Text = "No scripts in " .. Ed.DIR .. " yet.\nSave one, or type a path above.", Font = FONT, TextSize = 12, TextColor3 = C_DIM, LayoutOrder = 1 }, loadList)
+			end
+		end
+		local function openPath(p)
+			p = tostring(p or ""):gsub("^%s+", ""):gsub("%s+$", "")
+			if p == "" then return Status("Type a file name or path first", false) end
+			local tries = { p, Ed.DIR .. "/" .. p }
+			for _, ext in ipairs({ ".lua", ".luau", ".txt" }) do
+				tries[#tries + 1] = p .. ext
+				tries[#tries + 1] = Ed.DIR .. "/" .. p .. ext
+			end
+			for _, t in ipairs(tries) do
+				local ext = (t:match("%.(%w+)$") or ""):lower()
+				if ext == "txt" or ext == "lua" or ext == "luau" then
+					local ok, data = pcall(readfile, t)
+					if ok and type(data) == "string" then
+						loadText(data, t:match("([^/\\]+)$") or t)
+						loadPanel.Visible = false
+						return
+					end
+				end
+			end
+			Status("No .txt, .lua or .luau file found for '" .. p .. "'", false)
+		end
+
+		loadPanel = New("Frame", { Visible = false, Size = UDim2.fromScale(1, 1), BackgroundColor3 = BG, BorderSizePixel = 0, ZIndex = 8 }, edit)
+		loadPath = New("TextBox", { Position = UDim2.fromOffset(8, 8), Size = UDim2.new(1, -250, 0, 26), BackgroundColor3 = Color3.fromRGB(45, 45, 48), BorderSizePixel = 0, ClearTextOnFocus = false, Font = FONT, TextSize = 13, TextColor3 = WHITE, PlaceholderText = "file name or path (.txt, .lua, .luau)", PlaceholderColor3 = C_DIM, Text = "", TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true }, loadPanel)
+		New("UICorner", { CornerRadius = UDim.new(0, 4) }, loadPath)
+		New("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, loadPath)
+		local function pbtn(text, xo, w, cb)
+			local b = New("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, xo, 0, 8), Size = UDim2.fromOffset(w, 26), BackgroundColor3 = Color3.fromRGB(58, 58, 62), BorderSizePixel = 0, Text = text, Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, loadPanel)
+			New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+			b.MouseButton1Click:Connect(cb)
+			return b
+		end
+		pbtn("Open", -180, 60, function() openPath(loadPath.Text) end)
+		pbtn("Refresh", -116, 64, function() fillList() end)
+		pbtn("Close", -8, 100 - 44, function() loadPanel.Visible = false end)
+		loadList = New("ScrollingFrame", { Position = UDim2.fromOffset(8, 44), Size = UDim2.new(1, -16, 1, -52), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 6, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, loadPanel)
+		New("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, loadList)
+
+		btn("Run", 8, 56, function() m._run() end, true)
+		btn("Clear", 70, 56, function() setText("", 1); queueRefresh(); Status("Cleared"); box:CaptureFocus() end)
+		btn("Save", 132, 56, function()
+			if not Ed.HasFs() then return Status("This executor can't write files", false) end
+			local name = Ed.Clean(nameBox.Text)
+			local ok, err = pcall(function() Ed.EnsureDir() writefile(Ed.DIR .. "/" .. name, box.Text) end)
+			if ok then
+				nameBox.Text, m._name = name, name
+				Status("Saved " .. Ed.DIR .. "/" .. name)
+				ui.Notify("Saved " .. name)
+			else
+				Status("Save failed: " .. tostring(err), false)
+			end
+		end)
+		btn("Load", 194, 56, function()
+			if not Ed.HasFs() then return Status("This executor can't read files", false) end
+			fillList()
+			loadPanel.Visible = true
+		end)
+
+		function m._restyle(name)
+			local ts = V["Text Size"]
+			box.TextSize, hl.TextSize, gutLbl.TextSize = ts, ts, ts
+			measure()
+			if name == "Autocomplete" and not V.Autocomplete then hidePopup() end
+			queueRefresh()
+		end
+
+		measure()
+		box.TextSize, hl.TextSize, gutLbl.TextSize = V["Text Size"], V["Text Size"], V["Text Size"]
+		local startText = m._text
+		if startText == nil then
+			startText = "-- Zenith Executor\n-- Ctrl+Enter runs the script\n\nprint(\"Hello from Zenith\")\n"
+		end
+		setText(startText, #startText + 1)
+		measure()
+		queueRefresh()
+		setOpen(true)
+		m._getText = function() return box.Text end
+	end,
+	OnDisable = function(m)
+		if m._getText then m._text = m._getText() end
+		m._getText, m._run, m._restyle = nil, nil, nil
+		if m._win then m._win:Destroy() m._win = nil end
+		if m._tab then m._tab:Destroy() m._tab = nil end
+	end,
+}
+
+
 Module{ Name = "Waypoints", Category = "Utility", Passive = true, NoSave = true, Desc = "Ten waypoint slots for the game you are in. Name them, save your position, and teleport back. They are kept per game in their own file, separate from your config.",
 	Settings = {
 		Mode("Slot", function() return ui.WP.Labels() end, "1: empty", "Which of the ten slots the buttons below use."),
@@ -4459,7 +5722,7 @@ do
 		["Spider.Speed"] = 300, ["Gravity.Gravity"] = 1500, ["Dash.Power"] = 1000, ["Spinbot.Speed"] = 240, ["HipHeight.Height"] = 150,
 		["Jetpack.Power"] = 600, ["NoFall.Threshold"] = 400, ["AntiFling.Threshold"] = 5000, ["Follow.Distance"] = 200,
 		["ESP.Max Distance"] = 20000, ["NameTags.Max Distance"] = 20000, ["Tracers.Max Distance"] = 20000, ["Chams.Max Distance"] = 20000,
-		["CamDistance.Max Zoom"] = 10000, ["Freecam.Speed"] = 1000,
+		["CamDistance.Max Zoom"] = 10000, ["Freecam.Speed"] = 1000, ["FreeClimb.Speed"] = 300, ["Minimap.Range"] = 5000,
 		["Hitbox Visualizer.Max Distance"] = 20000, ["Hitbox Expander.Size"] = 200, ["FOV Circle.Radius"] = 1500,
 		["Aim Assist.Max Distance"] = 10000, ["Aim Assist.Pull Speed"] = 720, ["Aimbot.Max Distance"] = 10000, ["Triggerbot.Max Distance"] = 10000,
 	}
@@ -4810,9 +6073,14 @@ Module{ Name = "TargetHUD", Category = "Render", Desc = "Shows a small info card
 
 local function UpdateESP()
 	if not (ESP.Enabled or Names.Enabled or Tracers.Enabled) then
-		for _, d in pairs(Draw) do HideDraw(d) end
+		-- everything is hidden once when the last of the three turns off, not again every frame
+		if not ui._espIdle then
+			ui._espIdle = true
+			for _, d in pairs(Draw) do HideDraw(d) end
+		end
 		return
 	end
+	ui._espIdle = false
 	local vp = Camera.ViewportSize
 	local me = Root()
 	for _, p in ipairs(Players:GetPlayers()) do
@@ -5186,10 +6454,15 @@ end
 
 local function UpdateHover()
 	if not ui.MenuOpen then
-		for _, t in ipairs(HoverTargets) do t.over = false end
-		SetHover(nil)
+		-- with the menu closed this used to walk every hover target every frame; it now clears them once
+		if ui._hovLive then
+			ui._hovLive = false
+			for _, t in ipairs(HoverTargets) do t.over = false end
+			SetHover(nil)
+		end
 		return
 	end
+	ui._hovLive = true
 	local best, bestZ
 	for i = #HoverTargets, 1, -1 do
 		local t = HoverTargets[i]
@@ -6448,10 +7721,12 @@ RunService:BindToRenderStep("ZenithRender", Enum.RenderPriority.Camera.Value + 1
 	for _, m in ipairs(Modules) do if m.Enabled and m.OnRender then Safe(m.OnRender, m, dt) end end
 	Safe(UpdateESP)
 	Safe(UpdateHover)
+	-- animated themes repaint 30 times a second (20 in High Performance Mode) instead of every frame,
+	-- and the menu's own widgets are skipped while the menu is closed
 	ui._acc = (ui._acc or 0) + dt
-	if not ui.Perf or ui._acc >= 0.05 then
+	if ui._acc >= (ui.Perf and 0.05 or 0.033) then
 		ui._acc = 0
-		if ThemeName == "Rainbow" or Themes.G[ThemeName] then Repaint() end
+		if ThemeName == "Rainbow" or Themes.G[ThemeName] then Safe(ui.RepaintLive) end
 		Safe(ui.AuroraStep)
 	end
 	Safe(ui.ScrollStep, dt)
