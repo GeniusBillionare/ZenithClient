@@ -151,20 +151,6 @@ end
 local function Reg(inst, prop, offset)
 	AddPainter(inst, function() inst[prop] = Accent(offset) end)
 end
--- the per-frame version of Repaint for animated themes. Anything inside the menu is only repainted while the menu is
--- open (it repaints everything as soon as the menu opens again), so a closed menu costs almost nothing.
-function ui.RepaintLive()
-	local open = ui.MenuOpen
-	for i = #Painters, 1, -1 do
-		local p = Painters[i]
-		if not p.inst.Parent then
-			table.remove(Painters, i)
-		else
-			if p.menu == nil then p.menu = ui.MenuFrame ~= nil and p.inst:IsDescendantOf(ui.MenuFrame) end
-			if open or not p.menu then p.fn() end
-		end
-	end
-end
 
 local C_HEAD, C_ROW, C_ROWHOV, C_SET = Color3.fromRGB(16, 16, 22), Color3.fromRGB(24, 24, 32), Color3.fromRGB(38, 38, 50), Color3.fromRGB(15, 15, 20)
 local C_DIM, C_LIGHT, WHITE = Color3.fromRGB(135, 135, 150), Color3.fromRGB(200, 200, 212), Color3.new(1, 1, 1)
@@ -184,6 +170,21 @@ local CatDesc = {
 local Modules, ByCat = {}, {}
 for _, c in ipairs(Categories) do ByCat[c] = {} end
 local ui = {}
+
+-- the per-frame version of Repaint for animated themes. Anything inside the menu is only repainted while the menu is
+-- open (it repaints everything as soon as the menu opens again), so a closed menu costs almost nothing.
+function ui.RepaintLive()
+	local open = ui.MenuOpen
+	for i = #Painters, 1, -1 do
+		local p = Painters[i]
+		if not p.inst.Parent then
+			table.remove(Painters, i)
+		else
+			if p.menu == nil then p.menu = ui.MenuFrame ~= nil and p.inst:IsDescendantOf(ui.MenuFrame) end
+			if open or not p.menu then p.fn() end
+		end
+	end
+end
 
 ----------------------------------------------------------------------
 -- Zenith logo, drawn from polygons at runtime (no image upload needed)
