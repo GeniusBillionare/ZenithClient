@@ -2914,32 +2914,99 @@ end
 local function CmdKey(s) return (tostring(s):lower():gsub("[^%w]", "")) end
 
 -- find a module from what was typed: exact name first, then a prefix that only one module has
+-- short names people actually type (vfly for VehicleFly and so on)
+ui.Alias = {
+	vfly = "vehiclefly", vehfly = "vehiclefly", carfly = "vehiclefly", cfly = "vehiclefly", flyvehicle = "vehiclefly",
+	ij = "infinitejump", infjump = "infinitejump", multijump = "infinitejump", hj = "highjump", superjump = "highjump",
+	nc = "noclip", clip = "noclip", ghost = "noclip", walkthrough = "noclip", sp = "speed", speedhack = "speed", sh = "speed", run = "speed",
+	esp = "chams", wallhack = "chams", wh = "chams", fb = "fullbright", bright = "fullbright", light = "fullbright",
+	hb = "hitboxexpander", hitbox = "hitboxexpander", jesus = "jesus", waterwalk = "jesus", aw = "airwalk", fc = "freecam",
+	spin = "spinbot", tk = "telekinesis", tkinesis = "telekinesis", hop = "serverhop", shop = "serverhop", ctp = "clicktp", clicktele = "clicktp",
+	autoclick = "autoclicker", clicker = "autoclicker", tbot = "triggerbot", aim = "aimbot", assist = "aimassist", lag = "fakelag",
+	vel = "velocity", mag = "partmagnet", blast = "partblast", fps = "fpsunlocker", unlockfps = "fpsunlocker",
+	perf = "highperformancemode", lowgfx = "highperformancemode", keys = "keystrokes", map = "minimap", zoom = "camdistance",
+	time = "timechanger", wp = "waypoints", lookup = "playerlookup", games = "gameteleporter", gamelist = "gameteleporter",
+	explorer = "zenithexplorer", spy = "remotespy", rspy = "remotespy", remotes = "remotespy", exec = "zenithexecutor", executor = "zenithexecutor",
+	macro = "macros", afk = "antiafk", spawn = "tptospawn", tpspawn = "tptospawn", tpplayer = "tptoplayer", tpto = "tptoplayer",
+	antivoid = "antivoid", float = "airwalk", glide = "glide", climb = "freeclimb", wallclimb = "spider", walljump = "spider",
+	slide = "dash", bunny = "bhop", bunnyhop = "bhop", jet = "jetpack", antipartfling = "antipartfling", panic = "panic",
+}
+-- find a module from what was typed: an alias, the exact name, a prefix only one module has, then letters in order
 function ui.FindModule(q)
 	q = CmdKey(q)
 	if q == "" then return nil end
+	local al = ui.Alias[q]
+	for _, m in ipairs(Modules) do
+		if CmdKey(m.Name) == q then return m end
+	end
+	if al then
+		for _, m in ipairs(Modules) do if CmdKey(m.Name) == al then return m end end
+	end
 	local pre
 	for _, m in ipairs(Modules) do
 		local k = CmdKey(m.Name)
-		if k == q then return m end
 		if k:sub(1, #q) == q then
 			if pre == nil then pre = m else pre = false end
 		end
 	end
-	return pre or nil
+	if pre then return pre end
+	if pre == nil and #q >= 3 then
+		-- "vfly" is v, f, l, y in order inside "vehiclefly"; only used when exactly one module fits
+		local found
+		for _, m in ipairs(Modules) do
+			local k = CmdKey(m.Name)
+			if k:sub(1, 1) == q:sub(1, 1) then
+				local pos, ok = 1, true
+				for c in q:gmatch(".") do
+					local at = k:find(c, pos, true)
+					if not at then ok = false break end
+					pos = at + 1
+				end
+				if ok then
+					if found == nil then found = m else found = false break end
+				end
+			end
+		end
+		if found then return found end
+		-- a word from the middle of a name (spawn finds TP To Spawn)
+		local mid
+		for _, m in ipairs(Modules) do
+			if CmdKey(m.Name):find(q, 1, true) then
+				if mid == nil then mid = m else mid = false break end
+			end
+		end
+		if mid then return mid end
+	end
+	return nil
 end
 
+-- a player from part of a name or display name: exact, then the start, then anywhere inside.
+-- "me" is you, "random" and "nearest" pick for you.
+ui.CmdHooks = {}
 function ui.FindPlayer(q)
-	q = tostring(q or ""):lower()
+	q = tostring(q or ""):lower():gsub("^@", "")
 	if q == "" then return nil end
-	local best
-	for _, p in ipairs(Players:GetPlayers()) do
-		if p ~= LP then
-			local n, d = p.Name:lower(), p.DisplayName:lower()
-			if n == q or d == q then return p end
-			if not best and (n:sub(1, #q) == q or d:sub(1, #q) == q) then best = p end
+	local others = {}
+	for _, p in ipairs(Players:GetPlayers()) do if p ~= LP then others[#others + 1] = p end end
+	if q == "me" then return LP end
+	if q == "random" then return others[math.random(1, math.max(1, #others))] end
+	if q == "nearest" or q == "closest" then
+		local r, best, bd = Root(), nil, math.huge
+		for _, p in ipairs(others) do
+			local tr = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+			if tr and r and (tr.Position - r.Position).Magnitude < bd then best, bd = p, (tr.Position - r.Position).Magnitude end
 		end
+		return best
 	end
-	return best
+	local squash = q:gsub("[%s_%-]", "")
+	local start, inside
+	for _, p in ipairs(others) do
+		local n, d = p.Name:lower(), p.DisplayName:lower()
+		if n == q or d == q then return p end
+		if not start and (n:sub(1, #q) == q or d:sub(1, #q) == q) then start = p end
+		if not inside and (n:find(squash, 1, true) or d:find(squash, 1, true) or n:find(q, 1, true) or d:find(q, 1, true)) then inside = p end
+	end
+	return start or inside
 end
 
 -- sets one setting of one module from text. Returns ok, message
@@ -3093,6 +3160,10 @@ function ui.RunCommand(text, m)
 	if not cmd then return false end
 	cmd = cmd:lower()
 	local key = CmdKey(cmd)
+
+	-- commands that act on a named player ahead of the plain module (like ;fling bob)
+	local hook = ui.CmdHooks[key]
+	if hook and #words > 0 and hook(words, m) then return true end
 
 	-- a module with exactly this name wins, then the built-in commands, then un<module> and name prefixes
 	local mod = ui.FindModule(cmd)
@@ -3804,7 +3875,7 @@ do
 	Ed.TextService = game:GetService("TextService")
 end
 
-Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executor window: tabbed editor with Studio colors, autocomplete that reads your game, a console, a ScriptBlox browser and a settings page. Use the little tab on the left of your screen to open and close it. Ctrl+Enter runs the script.",
+Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executor window: tabbed editor with Studio colors, autocomplete that reads your game, a console, a ScriptBlox browser and a settings page. Use the little tab on the left of your screen to open and close it.",
 	Settings = {
 		Slider("Text Size", 10, 24, 1, 14, "Size of the code."),
 		Mode("Font", { "Code", "RobotoMono", "Inconsolata" }, "Code", "Font used in the editor."),
@@ -3824,10 +3895,11 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		local Closers = Ed.Closers
 		local TweenService, HttpService, LogService = game:GetService("TweenService"), game:GetService("HttpService"), game:GetService("LogService")
 		local function rgb(r, g, b) return Color3.fromRGB(r, g, b) end
+		-- same palette as the rest of Zenith (C_HEAD / C_ROW / C_ROWHOV) so every window looks like one product
 		local K = {
-			bg = rgb(34, 34, 36), side = rgb(28, 28, 30), main = rgb(42, 42, 45), edit = rgb(33, 33, 35), gut = rgb(40, 40, 43), cur = rgb(52, 52, 57),
-			btn = rgb(58, 58, 62), btnHi = rgb(78, 78, 84), line = rgb(22, 22, 24), tab = rgb(74, 74, 80), dim = rgb(150, 150, 158), text = rgb(204, 204, 204),
-			num = rgb(120, 120, 128), panel = rgb(40, 40, 43), pick = rgb(66, 66, 72), good = rgb(110, 210, 130), warn = rgb(255, 190, 80), bad = rgb(255, 105, 105),
+			bg = rgb(18, 18, 25), side = rgb(13, 13, 19), main = rgb(18, 18, 25), edit = rgb(15, 15, 20), gut = rgb(16, 16, 22), cur = rgb(28, 28, 40),
+			btn = rgb(24, 24, 32), btnHi = rgb(38, 38, 50), line = rgb(38, 38, 50), tab = rgb(46, 46, 60), dim = rgb(135, 135, 150), text = rgb(204, 204, 204),
+			num = rgb(95, 95, 112), panel = rgb(22, 22, 30), pick = rgb(38, 38, 50), good = rgb(110, 210, 130), warn = rgb(255, 190, 80), bad = rgb(255, 105, 105),
 		}
 		local ACC = { Blue = rgb(52, 132, 255), Purple = rgb(138, 92, 246), Green = rgb(60, 200, 120), Red = rgb(235, 70, 80), Orange = rgb(255, 150, 50), Pink = rgb(240, 100, 180), White = rgb(235, 235, 240) }
 		local function accentColor()
@@ -3844,11 +3916,11 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			for _, a in ipairs(accents) do if a[1].Parent then a[1][a[2]] = c end end
 		end
 
-		local W, H = 820, 470
+		local W, H = 840, 480
 		local vp = Camera.ViewportSize
 		if vp.X < 400 then vp = Vector2.new(1280, 720) end
 		W, H = math.min(W, vp.X - 40), math.min(H, vp.Y - 40)
-		local HEAD, SBW, PANW = 28, 56, 176
+		local HEAD, SBW, PANW = 38, 58, 180
 		local CX = SBW + 14
 		local CW = W - CX - 12
 		local CONT_Y = HEAD + 54
@@ -3863,7 +3935,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		end
 		local function button(parent, text, x, y, w, h, cb, primary)
 			local b = New("TextButton", { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = text, Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, parent)
-			New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+			New("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
 			New("UIStroke", { Color = K.line, Thickness = 1 }, b)
 			if primary then
 				b.BackgroundColor3 = accentColor()
@@ -3876,18 +3948,25 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		end
 
 		local win = New("Frame", { Name = "ZenithExecutor", Position = m._pos or UDim2.fromOffset(math.floor((vp.X - W) / 2), math.floor((vp.Y - H) / 2)), Size = UDim2.fromOffset(W, H), BackgroundColor3 = K.main, BorderSizePixel = 0, ClipsDescendants = true, ZIndex = 10 }, ui.Gui)
-		New("UICorner", { CornerRadius = UDim.new(0, 6) }, win)
-		New("UIStroke", { Color = K.line, Thickness = 1 }, win)
+		New("UICorner", { CornerRadius = UDim.new(0, 10) }, win)
+		local wstroke = New("UIStroke", { Thickness = 1.5, Transparency = 0.35 }, win)
+		AddPainter(wstroke, function() wstroke.Color = accentColor() end)
 		m._win = win
 
-		-- header: the colored bar along the top with the window name. Drag it (or the title) to move the window
-		local head = New("Frame", { Size = UDim2.new(1, 0, 0, HEAD), BorderSizePixel = 0, ZIndex = 2 }, win)
-		acc(head, "BackgroundColor3")
-		AddPainter(head, paintAccents)
-		New("UIGradient", { Color = ColorSequence.new(WHITE, rgb(205, 205, 205)), Rotation = 90 }, head)
-		New("TextLabel", { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(0, 220, 1, 0), BackgroundTransparency = 1, Text = "Zenith Executor", Font = FONT_B, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3 }, head)
-		New("TextLabel", { Position = UDim2.fromOffset(122, 0), Size = UDim2.new(0, 80, 1, 0), BackgroundTransparency = 1, Text = VERSION, Font = FONT, TextSize = 11, TextColor3 = rgb(235, 235, 245), TextTransparency = 0.25, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3 }, head)
-		local dragZone = New("Frame", { Size = UDim2.new(1, -80, 0, HEAD + 50), BackgroundTransparency = 1, ZIndex = 4 }, win)
+		-- header: same bar as Player Lookup and the other windows. Drag it to move the window
+		local head = New("Frame", { Size = UDim2.new(1, 0, 0, HEAD), BackgroundColor3 = K.side, BorderSizePixel = 0, ZIndex = 2 }, win)
+		New("UICorner", { CornerRadius = UDim.new(0, 10) }, head)
+		New("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 12), BackgroundColor3 = K.side, BorderSizePixel = 0, ZIndex = 2 }, head)
+		local logo = ui.DrawLogo(head, 20)
+		logo.AnchorPoint = Vector2.new(0, 0.5)
+		logo.Position = UDim2.new(0, 14, 0.5, -1)
+		logo.ZIndex = 3
+		local logoW = logo.Size.X.Offset
+		New("TextLabel", { Position = UDim2.fromOffset(14 + logoW + 8, 0), Size = UDim2.new(0, 200, 1, 0), BackgroundTransparency = 1, Text = "ZENITH", Font = FONT_B, TextSize = 15, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3 }, head)
+		New("TextLabel", { Position = UDim2.fromOffset(14 + logoW + 8 + 68, 0), Size = UDim2.new(0, 200, 1, 0), BackgroundTransparency = 1, Text = "Executor", Font = FONT, TextSize = 14, TextColor3 = C_DIM, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3 }, head)
+		local hline = New("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0, ZIndex = 4 }, head)
+		ui.StyleLine(hline, 0, head)
+		local dragZone = New("Frame", { Size = UDim2.new(1, -50, 0, HEAD + 50), BackgroundTransparency = 1, ZIndex = 4 }, win)
 		dragZone.InputBegan:Connect(function(i)
 			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
 				ui.BeginDrag(win, i, function() m._pos = win.Position end)
@@ -3896,7 +3975,8 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		local function ctl(text, xo)
 			return New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, xo, 0, HEAD / 2), Size = UDim2.fromOffset(26, 22), BackgroundTransparency = 1, Text = text, Font = FONT_B, TextSize = 14, TextColor3 = WHITE, ZIndex = 5 }, win)
 		end
-		local closeB, minB = ctl("X", -6), ctl("-", -34)
+		local closeB = ctl("X", -8)
+		closeB.TextColor3 = C_LIGHT
 
 		-- sidebar
 		local side = New("Frame", { Position = UDim2.fromOffset(0, HEAD), Size = UDim2.new(0, SBW, 1, -HEAD), BackgroundColor3 = K.side, BorderSizePixel = 0 }, win)
@@ -3918,7 +3998,6 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		end
 		tab.MouseButton1Click:Connect(function() setOpen(not win.Visible) end)
 		closeB.MouseButton1Click:Connect(function() setOpen(false) end)
-		minB.MouseButton1Click:Connect(function() setOpen(false) end)
 
 		-- one container per page, all the same size
 		local pages = {}
@@ -3973,7 +4052,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 
 		local function cmdBox()
 			local b = New("TextBox", { Position = UDim2.fromOffset(0, CH - 76), Size = UDim2.fromOffset(CW, 30), BackgroundColor3 = K.edit, BorderSizePixel = 0, ClearTextOnFocus = false, Font = Enum.Font.Code, TextSize = 13, TextColor3 = WHITE, PlaceholderText = "Run a line of Lua here and press Enter", PlaceholderColor3 = K.dim, Text = "", TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true }, pgC)
-			New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+			New("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
 			New("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, b)
 			return b
 		end
@@ -4022,7 +4101,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		local tabHolder = New("Frame", { Size = UDim2.fromOffset(EW, 22), BackgroundTransparency = 1 }, pgE)
 		New("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, tabHolder)
 		local edit = New("Frame", { Position = UDim2.fromOffset(0, TOP), Size = UDim2.fromOffset(EW, EDH), BackgroundColor3 = K.edit, BorderSizePixel = 0, ClipsDescendants = true }, pgE)
-		New("UICorner", { CornerRadius = UDim.new(0, 4) }, edit)
+		New("UICorner", { CornerRadius = UDim.new(0, 6) }, edit)
 		local gutter = New("Frame", { Size = UDim2.new(0, 46, 1, 0), BackgroundColor3 = K.gut, BorderSizePixel = 0, ClipsDescendants = true }, edit)
 		local gutLbl = New("TextLabel", { Position = UDim2.fromOffset(0, 2), Size = UDim2.new(1, -10, 0, 20), BackgroundTransparency = 1, Font = codeFont, TextSize = 14, TextColor3 = K.num, TextXAlignment = Enum.TextXAlignment.Right, TextYAlignment = Enum.TextYAlignment.Top, Text = "1" }, gutter)
 		local scroll = New("ScrollingFrame", { Position = UDim2.fromOffset(46, 0), Size = UDim2.new(1, -46, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 8, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), ScrollingDirection = Enum.ScrollingDirection.XY, ElasticBehavior = Enum.ElasticBehavior.Never }, edit)
@@ -4047,7 +4126,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		local KCOL = { ["local"] = rgb(204, 204, 204), func = rgb(253, 251, 172), child = rgb(150, 220, 150), prop = rgb(97, 161, 241), event = rgb(255, 198, 0), method = rgb(190, 140, 240), enum = rgb(255, 198, 0), global = rgb(132, 214, 247), class = rgb(132, 214, 247), keyword = rgb(248, 109, 124) }
 		local KLET = { ["local"] = "v", func = "f", child = "o", prop = "p", event = "e", method = "m", enum = "n", global = "g", class = "c", keyword = "k" }
 		local popup = New("Frame", { Visible = false, Size = UDim2.fromOffset(220, 20), BackgroundColor3 = K.main, BorderSizePixel = 0, ZIndex = 5 }, edit)
-		New("UICorner", { CornerRadius = UDim.new(0, 4) }, popup)
+		New("UICorner", { CornerRadius = UDim.new(0, 6) }, popup)
 		New("UIStroke", { Color = K.line, Thickness = 1 }, popup)
 		New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, popup)
 		local sugg, sel, top, suggKey, quietAt, lastRes, navAt = {}, 1, 1, "", 0, nil, 0
@@ -4241,11 +4320,6 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 				return true
 			end
 			if ch == "\n" then
-				if UIS:IsKeyDown(Enum.KeyCode.LeftControl) or UIS:IsKeyDown(Enum.KeyCode.RightControl) then
-					setText(new:sub(1, cur - 2) .. new:sub(cur), cur - 1)
-					m._run()
-					return true
-				end
 				if popup.Visible and sugg[sel] then
 					setText(new:sub(1, cur - 2) .. new:sub(cur), cur - 1)
 					accept(sugg[sel])
@@ -4345,7 +4419,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		-- ---- script tabs -----------------------------------------------------------------------------------------
 		local tabs = m._tabs
 		if not tabs then
-			tabs = { { name = "Script", text = "-- Zenith Executor\n-- Ctrl+Enter runs the script\n\nprint(\"Hello from Zenith\")\n" } }
+			tabs = { { name = "Script", text = "-- Zenith Executor\n\nprint(\"Hello from Zenith\")\n" } }
 			m._tabs, m._cur, m._count = tabs, 1, 1
 		end
 		local cur = m._cur or 1
@@ -4381,7 +4455,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 				local active = i == cur
 				local nameW = math.clamp(#t.name * 7 + 20, 56, 140)
 				local b = New("TextButton", { Size = UDim2.fromOffset(nameW + (#tabs > 1 and 18 or 0), 22), BackgroundColor3 = active and K.tab or K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = "", LayoutOrder = i }, tabHolder)
-				New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+				New("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
 				if active then acc(New("Frame", { Position = UDim2.new(0, 6, 1, -2), Size = UDim2.new(1, -12, 0, 2), BorderSizePixel = 0 }, b), "BackgroundColor3") end
 				New("TextLabel", { Position = UDim2.fromOffset(9, 0), Size = UDim2.new(1, -(#tabs > 1 and 28 or 12), 1, 0), BackgroundTransparency = 1, Text = t.name, Font = FONT, TextSize = 12, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, b)
 				b.MouseButton1Click:Connect(function() switchTab(i) end)
@@ -4392,7 +4466,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			end
 			if #tabs < 8 then
 				local p = New("TextButton", { Size = UDim2.fromOffset(24, 22), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = "+", Font = FONT_B, TextSize = 14, TextColor3 = WHITE, LayoutOrder = #tabs + 1 }, tabHolder)
-				New("UICorner", { CornerRadius = UDim.new(0, 4) }, p)
+				New("UICorner", { CornerRadius = UDim.new(0, 6) }, p)
 				hov(p, K.btn, K.btnHi)
 				p.MouseButton1Click:Connect(function() addTab() end)
 			end
@@ -4426,7 +4500,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 
 		-- ---- saved scripts list (right of the editor) -------------------------------------------------------------
 		local panel = New("ScrollingFrame", { Position = UDim2.fromOffset(EW + 8, TOP), Size = UDim2.fromOffset(PANW, EDH), BackgroundColor3 = K.panel, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, pgE)
-		New("UICorner", { CornerRadius = UDim.new(0, 4) }, panel)
+		New("UICorner", { CornerRadius = UDim.new(0, 6) }, panel)
 		New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, panel)
 		New("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, panel)
 		local selPath, selName
@@ -4486,7 +4560,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			}
 			local wp = win.AbsolutePosition
 			menu = New("Frame", { Position = UDim2.fromOffset(x - wp.X, y - wp.Y), Size = UDim2.fromOffset(120, #opts * 26 + 6), BackgroundColor3 = K.main, BorderSizePixel = 0, ZIndex = 30 }, win)
-			New("UICorner", { CornerRadius = UDim.new(0, 4) }, menu)
+			New("UICorner", { CornerRadius = UDim.new(0, 6) }, menu)
 			New("UIStroke", { Color = K.tab, Thickness = 1 }, menu)
 			for i, o in ipairs(opts) do
 				local b = New("TextButton", { Position = UDim2.fromOffset(3, 3 + (i - 1) * 26), Size = UDim2.new(1, -6, 0, 24), BackgroundColor3 = K.main, BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. o[1], Font = FONT, TextSize = 13, TextColor3 = o[1] == "Delete" and K.bad or WHITE, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 31 }, menu)
@@ -4597,10 +4671,10 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		local BASE = "https://scriptblox.com/api/script/"
 		local hubPage, hubTotal, hubQuery, hubBusy = 1, 1, "", false
 		local hubSearch = New("TextBox", { Size = UDim2.fromOffset(300, 30), BackgroundColor3 = K.edit, BorderSizePixel = 0, ClearTextOnFocus = false, Font = FONT, TextSize = 13, TextColor3 = WHITE, PlaceholderText = "Search ScriptBlox (a game or script name)", PlaceholderColor3 = K.dim, Text = "", TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true }, pgH)
-		New("UICorner", { CornerRadius = UDim.new(0, 4) }, hubSearch)
+		New("UICorner", { CornerRadius = UDim.new(0, 6) }, hubSearch)
 		New("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, hubSearch)
 		local hubList = New("ScrollingFrame", { Position = UDim2.fromOffset(0, 40), Size = UDim2.fromOffset(CW, CH - 40 - 30), BackgroundColor3 = K.edit, BorderSizePixel = 0, ScrollBarThickness = 6, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, pgH)
-		New("UICorner", { CornerRadius = UDim.new(0, 4) }, hubList)
+		New("UICorner", { CornerRadius = UDim.new(0, 6) }, hubList)
 		New("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, hubList)
 		New("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingTop = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6) }, hubList)
 		local hubStat = New("TextLabel", { Position = UDim2.fromOffset(0, CH - 24), Size = UDim2.fromOffset(CW, 22), BackgroundTransparency = 1, Text = "", Font = FONT, TextSize = 12, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Left }, pgH)
@@ -4653,7 +4727,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 
 		local function hubCard(s, order)
 			local f = New("Frame", { Size = UDim2.new(1, 0, 0, 54), BackgroundColor3 = K.panel, BorderSizePixel = 0, LayoutOrder = order }, hubList)
-			New("UICorner", { CornerRadius = UDim.new(0, 4) }, f)
+			New("UICorner", { CornerRadius = UDim.new(0, 6) }, f)
 			New("TextLabel", { Position = UDim2.fromOffset(10, 6), Size = UDim2.new(1, -250, 0, 20), BackgroundTransparency = 1, Text = tostring(s.title or "Untitled"), Font = FONT_B, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, f)
 			local tags = {}
 			if s.isUniversal then tags[#tags + 1] = '<font color="#8fd0ff">UNIVERSAL</font>' end
@@ -4664,7 +4738,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			New("TextLabel", { Position = UDim2.fromOffset(10, 28), Size = UDim2.new(1, -250, 0, 18), BackgroundTransparency = 1, RichText = true, Text = (tostring(gname):gsub("[<>&]", "")) .. "  -  " .. tostring(s.views or 0) .. " views" .. (#tags > 0 and ("   " .. table.concat(tags, "  ")) or ""), Font = FONT, TextSize = 11, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, f)
 			local function mini(text, xo, cb, primary)
 				local b = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, xo, 0.5, 0), Size = UDim2.fromOffset(70, 28), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = text, Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, f)
-				New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+				New("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
 				if primary then acc(b, "BackgroundColor3") else hov(b, K.btn, K.btnHi) end
 				b.MouseButton1Click:Connect(cb)
 			end
@@ -4740,7 +4814,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		end
 		local function stepBtn(parent, text, xo, cb)
 			local b = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, xo, 0.5, 0), Size = UDim2.fromOffset(26, 26), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = text, Font = FONT_B, TextSize = 15, TextColor3 = WHITE }, parent)
-			New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+			New("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
 			hov(b, K.btn, K.btnHi)
 			b.MouseButton1Click:Connect(cb)
 		end
@@ -4755,7 +4829,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 					if s then
 						order += 1
 						local row = New("Frame", { Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = K.panel, BorderSizePixel = 0, LayoutOrder = order }, setScroll)
-						New("UICorner", { CornerRadius = UDim.new(0, 4) }, row)
+						New("UICorner", { CornerRadius = UDim.new(0, 6) }, row)
 						New("TextLabel", { Position = UDim2.fromOffset(12, 5), Size = UDim2.new(1, -240, 0, 18), BackgroundTransparency = 1, Text = name, Font = FONT_B, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left }, row)
 						New("TextLabel", { Position = UDim2.fromOffset(12, 23), Size = UDim2.new(1, -240, 0, 16), BackgroundTransparency = 1, Text = s.Desc or "", Font = FONT, TextSize = 11, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, row)
 						if s.Type == "Toggle" then
@@ -4768,7 +4842,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 							pill.MouseButton1Click:Connect(function() V[name] = not V[name]; changed(name) end)
 						elseif s.Type == "Mode" then
 							local b = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(120, 26), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = tostring(V[name]), Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, row)
-							New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+							New("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
 							hov(b, K.btn, K.btnHi)
 							b.MouseButton1Click:Connect(function()
 								local o = type(s.Options) == "function" and s.Options() or s.Options
@@ -4797,7 +4871,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		-- ================================================================================================
 		-- sidebar and page switching
 		-- ================================================================================================
-		local TITLES = { exec = "Execution", console = "Console", hub = "Script Hub", set = "Settings" }
+		local TITLES = { exec = "Execution", console = "Output", hub = "Script Hub", set = "Settings" }
 		local sideBtns = {}
 		setPage = function(p)
 			for k, f in pairs(pages) do f.Visible = k == p end
@@ -4813,47 +4887,54 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			m._page = p
 		end
 		local IC = rgb(215, 215, 220)
-		local function ib(c, x, y, w, h)
-			return New("Frame", { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BackgroundColor3 = IC, BorderSizePixel = 0 }, c)
+		-- icons are drawn from straight lines so they stay sharp at any size
+		local function seg(c, x1, y1, x2, y2, th)
+			local dx, dy = x2 - x1, y2 - y1
+			local len = math.sqrt(dx * dx + dy * dy)
+			New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset((x1 + x2) / 2, (y1 + y2) / 2), Size = UDim2.fromOffset(len + th * 0.6, th), Rotation = math.deg(math.atan2(dy, dx)), BackgroundColor3 = IC, BorderSizePixel = 0 }, c)
+		end
+		-- points are on a 24 x 24 grid; the icon frame is 30 x 30
+		local K24 = 30 / 24
+		local function poly(c, pts, closed, th)
+			local n = #pts / 2
+			for i = 1, (closed and n or n - 1) do
+				local j = i % n + 1
+				seg(c, pts[2 * i - 1] * K24, pts[2 * i] * K24, pts[2 * j - 1] * K24, pts[2 * j] * K24, th or 2)
+			end
+		end
+		local function bar(c, x, y, w, h)
+			New("Frame", { Position = UDim2.fromOffset(x * K24, y * K24), Size = UDim2.fromOffset(w * K24, h * K24), BackgroundColor3 = IC, BorderSizePixel = 0 }, c)
 		end
 		local function sideBtn(key, idx, draw)
 			local b = New("TextButton", { Position = UDim2.fromOffset(0, (idx - 1) * 60), Size = UDim2.new(1, 0, 0, 59), BackgroundColor3 = K.side, BorderSizePixel = 0, AutoButtonColor = false, Text = "" }, side)
 			New("Frame", { Position = UDim2.new(0, 0, 1, -1), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = K.line, BorderSizePixel = 0 }, b)
-			local bar = acc(New("Frame", { Size = UDim2.new(0, 3, 1, 0), BorderSizePixel = 0, Visible = false }, b), "BackgroundColor3")
-			local c = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.52, 0.5), Size = UDim2.fromOffset(28, 28), BackgroundTransparency = 1 }, b)
+			local barF = acc(New("Frame", { Size = UDim2.new(0, 3, 1, 0), BorderSizePixel = 0, Visible = false }, b), "BackgroundColor3")
+			local c = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.52, 0.5), Size = UDim2.fromOffset(30, 30), BackgroundTransparency = 1 }, b)
 			draw(c)
 			b.MouseButton1Click:Connect(function() setPage(key) end)
-			sideBtns[key] = { btn = b, bar = bar }
+			b.MouseEnter:Connect(function() if m._page ~= key then b.BackgroundColor3 = K.btn end end)
+			b.MouseLeave:Connect(function() b.BackgroundColor3 = (m._page == key) and K.main or K.side end)
+			sideBtns[key] = { btn = b, bar = barF }
 		end
-		-- the Execution icon: a square with its top-right corner open and a stroke through the gap
-		sideBtn("exec", 1, function(c)
-			ib(c, 1, 5, 2, 21)
-			ib(c, 1, 24, 23, 2)
-			ib(c, 1, 5, 14, 2)
-			ib(c, 22, 14, 2, 12)
-			local d = ib(c, 0, 0, 17, 3)
-			d.AnchorPoint = Vector2.new(0.5, 0.5)
-			d.Position = UDim2.fromOffset(17, 11)
-			d.Rotation = -45
-			ib(c, 22, 2, 5, 2)
-			ib(c, 25, 2, 2, 5)
+		-- order from the top: Execution, Script Hub, Output, Settings
+		sideBtn("exec", 1, function(c)   -- paper plane
+			poly(c, { 22, 2, 15, 22, 11, 13, 2, 9 }, true)
+			seg(c, 22 * K24, 2 * K24, 11 * K24, 13 * K24, 2)
 		end)
-		sideBtn("console", 2, function(c)
-			New("TextLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = ">_", Font = Enum.Font.Code, TextSize = 24, TextColor3 = IC }, c)
+		sideBtn("hub", 2, function(c)    -- folder
+			poly(c, { 2, 6, 2, 19, 4, 21, 20, 21, 22, 19, 22, 9, 20, 7, 11, 7, 9, 4, 4, 4, 2, 6 }, false)
+			seg(c, 2 * K24, 10 * K24, 22 * K24, 10 * K24, 2)
 		end)
-		sideBtn("hub", 3, function(c)
-			local g = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(25, 25), BackgroundTransparency = 1 }, c)
-			New("UICorner", { CornerRadius = UDim.new(1, 0) }, g)
-			New("UIStroke", { Color = IC, Thickness = 2 }, g)
-			local e = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(11, 25), BackgroundTransparency = 1 }, c)
-			New("UICorner", { CornerRadius = UDim.new(1, 0) }, e)
-			New("UIStroke", { Color = IC, Thickness = 2 }, e)
-			ib(c, 1, 13, 26, 2)
+		sideBtn("console", 3, function(c) -- </>
+			poly(c, { 16, 18, 22, 12, 16, 6 }, false)
+			poly(c, { 8, 6, 2, 12, 8, 18 }, false)
+			seg(c, 14 * K24, 4 * K24, 10 * K24, 20 * K24, 2)
 		end)
-		sideBtn("set", 4, function(c)
+		sideBtn("set", 4, function(c)    -- sliders
 			for k = 0, 2 do
-				ib(c, 0, 5 + k * 9, 28, 2)
-				ib(c, 4 + ((k * 11) % 17), 2 + k * 9, 4, 8)
+				bar(c, 2, 5 + k * 7 - 1, 20, 2)
+				local kx = ({ 15, 6, 12 })[k + 1]
+				bar(c, kx, 5 + k * 7 - 3, 3, 6)
 			end
 		end)
 
@@ -4893,6 +4974,883 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		if m._tab then m._tab:Destroy() m._tab = nil end
 	end,
 }
+
+----------------------------------------------------------------------
+-- shared window pieces for Zenith Explorer, Remote Spy and Macros (same look as Player Lookup)
+----------------------------------------------------------------------
+function ui.NewWindow(name, title, W, H, onClose)
+	local vp = Camera.ViewportSize
+	if vp.X < 400 then vp = Vector2.new(1280, 720) end
+	W, H = math.min(W, vp.X - 20), math.min(H, vp.Y - 30)
+	local win = New("Frame", { Name = name, Size = UDim2.fromOffset(W, H), Position = UDim2.fromOffset(math.floor((vp.X - W) / 2), math.floor((vp.Y - H) / 2)), BackgroundColor3 = Color3.fromRGB(18, 18, 25), BorderSizePixel = 0, ZIndex = 60, ClipsDescendants = true }, ui.Gui)
+	New("UICorner", { CornerRadius = UDim.new(0, 10) }, win)
+	local stroke = New("UIStroke", { Thickness = 1.5, Transparency = 0.35 }, win)
+	AddPainter(stroke, function() stroke.Color = Accent(0.2) end)
+	local bar = New("TextButton", { Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = Color3.fromRGB(13, 13, 19), BorderSizePixel = 0, AutoButtonColor = false, Text = "" }, win)
+	New("UICorner", { CornerRadius = UDim.new(0, 10) }, bar)
+	New("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 12), BackgroundColor3 = Color3.fromRGB(13, 13, 19), BorderSizePixel = 0 }, bar)
+	New("TextLabel", { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(0.6, 0, 1, 0), BackgroundTransparency = 1, Text = title, Font = FONT_B, TextSize = 16, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left }, bar)
+	local x = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(24, 24), BackgroundTransparency = 1, Text = "X", Font = FONT_B, TextSize = 14, TextColor3 = C_LIGHT }, bar)
+	x.MouseButton1Click:Connect(onClose)
+	bar.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then ui.BeginDrag(win, i) end
+	end)
+	local line = New("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0 }, bar)
+	ui.StyleLine(line, 0, bar)
+	return win, W, H
+end
+
+function ui.WBtn(parent, text, x, y, w, h, cb)
+	local b = New("TextButton", { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BackgroundColor3 = C_ROW, BorderSizePixel = 0, AutoButtonColor = false, Text = text, Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, parent)
+	New("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
+	b.MouseEnter:Connect(function() b.BackgroundColor3 = C_ROWHOV end)
+	b.MouseLeave:Connect(function() b.BackgroundColor3 = C_ROW end)
+	b.MouseButton1Click:Connect(cb)
+	return b
+end
+
+function ui.WBox(parent, x, y, w, h, placeholder)
+	local b = New("TextBox", { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BackgroundColor3 = C_HEAD, BorderSizePixel = 0, ClearTextOnFocus = false, Font = FONT, TextSize = 13, TextColor3 = WHITE, PlaceholderText = placeholder or "", PlaceholderColor3 = C_DIM, Text = "", TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true }, parent)
+	New("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
+	New("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, b)
+	return b
+end
+
+function ui.WLabel(parent, text, x, y, w, h, size, color, font)
+	return New("TextLabel", { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BackgroundTransparency = 1, Text = text, Font = font or FONT, TextSize = size or 12, TextColor3 = color or C_LIGHT, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, parent)
+end
+
+-- path of an instance as code you can paste: game.Workspace.Folder["Part 1"]
+ui.KEYW = {}
+for w in ("and break do else elseif end false for function if in local nil not or repeat return then true until while continue"):gmatch("%S+") do ui.KEYW[w] = true end
+function ui.PathOf(inst)
+	local parts, cur = {}, inst
+	while cur and cur ~= game do
+		parts[#parts + 1] = cur
+		cur = cur.Parent
+	end
+	if cur ~= game then return "nil -- " .. tostring(inst.Name) end
+	local s = "game"
+	for i = #parts, 1, -1 do
+		local o = parts[i]
+		local nm = o.Name
+		if i == #parts then
+			s = s .. ':GetService("' .. o.ClassName .. '")'
+			if o.ClassName ~= nm then s = "game:FindFirstChild(\"" .. nm .. "\")" end
+		elseif nm:match("^[%a_][%w_]*$") and not ui.KEYW[nm] then s = s .. "." .. nm
+		else s = s .. '["' .. nm:gsub('\\', '\\\\'):gsub('"', '\\"') .. '"]' end
+	end
+	return s
+end
+
+-- turns a value into code text (used by Remote Spy and the Explorer)
+function ui.Ser(v, depth, seen)
+	depth, seen = depth or 0, seen or {}
+	local t = typeof(v)
+	if t == "string" then return string.format("%q", v)
+	elseif t == "number" then
+		if v ~= v then return "0/0" elseif v == math.huge then return "math.huge" elseif v == -math.huge then return "-math.huge" end
+		return tostring(v)
+	elseif t == "boolean" or t == "nil" then return tostring(v)
+	elseif t == "Instance" then return ui.PathOf(v)
+	elseif t == "Vector3" then return ("Vector3.new(%s, %s, %s)"):format(v.X, v.Y, v.Z)
+	elseif t == "Vector2" then return ("Vector2.new(%s, %s)"):format(v.X, v.Y)
+	elseif t == "CFrame" then return "CFrame.new(" .. table.concat({ v:GetComponents() }, ", ") .. ")"
+	elseif t == "Color3" then return ("Color3.fromRGB(%d, %d, %d)"):format(math.floor(v.R * 255 + 0.5), math.floor(v.G * 255 + 0.5), math.floor(v.B * 255 + 0.5))
+	elseif t == "UDim2" then return ("UDim2.new(%s, %s, %s, %s)"):format(v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset)
+	elseif t == "UDim" then return ("UDim.new(%s, %s)"):format(v.Scale, v.Offset)
+	elseif t == "EnumItem" then return tostring(v)
+	elseif t == "BrickColor" then return ('BrickColor.new("%s")'):format(v.Name)
+	elseif t == "table" then
+		if seen[v] or depth > 4 then return "{}" end
+		seen[v] = true
+		local out, n = {}, 0
+		for k, val in pairs(v) do
+			n += 1
+			if n > 40 then out[#out + 1] = "-- ..."; break end
+			local key
+			if type(k) == "number" and k == #out + 1 and n == k then key = ""
+			elseif type(k) == "string" and k:match("^[%a_][%w_]*$") and not ui.KEYW[k] then key = k .. " = "
+			else key = "[" .. ui.Ser(k, depth + 1, seen) .. "] = " end
+			out[#out + 1] = key .. ui.Ser(val, depth + 1, seen)
+		end
+		seen[v] = nil
+		return "{" .. table.concat(out, ", ") .. "}"
+	end
+	return "nil --[[" .. t .. "]]"
+end
+
+----------------------------------------------------------------------
+-- Zenith Explorer: the game tree on the left, the selected thing's properties on the right
+----------------------------------------------------------------------
+ui.EX = { expanded = {}, propCache = {} }
+function ui.EX.Destroy()
+	local EX = ui.EX
+	if EX.win then EX.win:Destroy(); EX.win = nil end
+	for _, c in ipairs(EX.conns or {}) do c:Disconnect() end
+	EX.conns, EX.sel = nil, nil
+end
+function ui.EX.Build()
+	local EX = ui.EX
+	if EX.win then return end
+	local win, W, H = ui.NewWindow("ZenithExplorer", "Zenith Explorer", 860, 500, function()
+		if EX.mod then SetEnabled(EX.mod, false) else ui.EX.Destroy() end
+	end)
+	EX.win, EX.conns = win, {}
+	local RH = 20
+	local LW = math.floor(W * 0.46)
+	local flat, dirty, search = {}, true, ""
+	local list, canvas, rows, render, refreshProps, selectInst
+
+	-- ---- left: search + tree ----
+	local box = ui.WBox(win, 10, 48, LW - 70, 28, "Search by name or class")
+	ui.WBtn(win, "Refresh", LW - 54, 48, 54, 28, function() dirty = true end)
+	list = New("ScrollingFrame", { Position = UDim2.fromOffset(10, 82), Size = UDim2.fromOffset(LW - 10, H - 92), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 5, CanvasSize = UDim2.new(), ElasticBehavior = Enum.ElasticBehavior.Never }, win)
+	New("UICorner", { CornerRadius = UDim.new(0, 6) }, list)
+
+	local function badge(inst)
+		local function is(c) return inst:IsA(c) end
+		if inst.ClassName == "Workspace" then return "W", Color3.fromRGB(120, 200, 120) end
+		if is("Model") then return "M", Color3.fromRGB(170, 140, 255) end
+		if is("BasePart") then return "P", Color3.fromRGB(100, 170, 255) end
+		if is("Folder") then return "F", Color3.fromRGB(240, 200, 90) end
+		if is("LuaSourceContainer") then return "S", Color3.fromRGB(110, 220, 220) end
+		if is("RemoteEvent") or is("RemoteFunction") or is("BindableEvent") or is("BindableFunction") or inst.ClassName == "UnreliableRemoteEvent" then return "R", Color3.fromRGB(255, 130, 130) end
+		if is("GuiObject") or is("LayerCollector") then return "U", Color3.fromRGB(255, 160, 100) end
+		if is("Humanoid") then return "H", Color3.fromRGB(255, 120, 190) end
+		if is("ValueBase") then return "V", Color3.fromRGB(190, 190, 120) end
+		if is("Sound") then return "A", Color3.fromRGB(150, 220, 150) end
+		if inst.Parent == game then return "*", Color3.fromRGB(180, 180, 200) end
+		return "o", C_DIM
+	end
+
+	local function flatten()
+		table.clear(flat)
+		local q = search:lower()
+		if q ~= "" then
+			local ok, all = pcall(function() return game:GetDescendants() end)
+			if ok then
+				for _, d in ipairs(all) do
+					local okN, hit = pcall(function() return d.Name:lower():find(q, 1, true) or d.ClassName:lower():find(q, 1, true) end)
+					if okN and hit then
+						flat[#flat + 1] = { inst = d, depth = 0 }
+						if #flat >= 500 then break end
+					end
+				end
+			end
+		else
+			local function walk(inst, depth)
+				flat[#flat + 1] = { inst = inst, depth = depth }
+				if EX.expanded[inst] then
+					local ok, kids = pcall(inst.GetChildren, inst)
+					if ok then for _, k in ipairs(kids) do walk(k, depth + 1) end end
+				end
+			end
+			for _, s in ipairs(game:GetChildren()) do walk(s, 0) end
+		end
+		list.CanvasSize = UDim2.fromOffset(0, #flat * RH + 4)
+	end
+
+	-- only about 30 rows exist; they are re-pointed at whatever is on screen
+	local pool = {}
+	local function makeRow(n)
+		local b = New("TextButton", { Size = UDim2.new(1, -4, 0, RH), BackgroundColor3 = C_ROWHOV, BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false, Text = "" }, list)
+		local arrow = New("TextLabel", { Size = UDim2.fromOffset(14, RH), BackgroundTransparency = 1, Font = FONT_B, TextSize = 11, TextColor3 = C_LIGHT }, b)
+		local bd = New("TextLabel", { Size = UDim2.fromOffset(14, RH), BackgroundTransparency = 1, Font = FONT_B, TextSize = 12 }, b)
+		local nm = New("TextLabel", { Size = UDim2.new(1, -60, 1, 0), BackgroundTransparency = 1, Font = FONT, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, b)
+		local row = { b = b, arrow = arrow, bd = bd, nm = nm }
+		b.MouseButton1Click:Connect(function()
+			local node = row.node
+			if not node then return end
+			local mx = ui.MousePos().X - b.AbsolutePosition.X
+			local ax = 4 + node.depth * 14
+			if mx >= ax - 2 and mx <= ax + 14 and node.has then
+				EX.expanded[node.inst] = not EX.expanded[node.inst] or nil
+				dirty = true
+			else
+				selectInst(node.inst)
+				if os.clock() - (row.lastClick or 0) < 0.35 and node.has then EX.expanded[node.inst] = not EX.expanded[node.inst] or nil; dirty = true end
+				row.lastClick = os.clock()
+			end
+		end)
+		pool[n] = row
+		return row
+	end
+	render = function()
+		local top = list.CanvasPosition.Y
+		local first = math.floor(top / RH) + 1
+		local need = math.ceil(list.AbsoluteSize.Y / RH) + 2
+		for n = 1, need do
+			local row = pool[n] or makeRow(n)
+			local node = flat[first + n - 1]
+			row.node = node
+			if node then
+				local inst = node.inst
+				local okK, kids = pcall(inst.GetChildren, inst)
+				node.has = okK and #kids > 0
+				row.b.Visible = true
+				row.b.Position = UDim2.fromOffset(0, (first + n - 2) * RH + 2)
+				local ax = 4 + node.depth * 14
+				row.arrow.Position = UDim2.fromOffset(ax, 0)
+				row.arrow.Text = node.has and (EX.expanded[inst] and "v" or ">") or ""
+				local ch, col = badge(inst)
+				row.bd.Position = UDim2.fromOffset(ax + 16, 0)
+				row.bd.Text, row.bd.TextColor3 = ch, col
+				row.nm.Position = UDim2.fromOffset(ax + 34, 0)
+				row.nm.Size = UDim2.new(1, -(ax + 38), 1, 0)
+				local okN, name = pcall(function() return inst.Name end)
+				row.nm.Text = okN and name or "?"
+				row.b.BackgroundTransparency = (EX.sel == inst) and 0.2 or 1
+				row.b.BackgroundColor3 = (EX.sel == inst) and Accent(0):Lerp(Color3.new(0, 0, 0), 0.45) or C_ROWHOV
+			else
+				row.b.Visible = false
+			end
+		end
+		for n = need + 1, #pool do pool[n].b.Visible = false end
+	end
+	table.insert(EX.conns, list:GetPropertyChangedSignal("CanvasPosition"):Connect(render))
+	table.insert(EX.conns, list:GetPropertyChangedSignal("AbsoluteSize"):Connect(render))
+	box:GetPropertyChangedSignal("Text"):Connect(function() search = box.Text; dirty = true end)
+	local lastScan = 0
+	local function markDirty() dirty = true end
+	table.insert(EX.conns, game.DescendantAdded:Connect(markDirty))
+	table.insert(EX.conns, game.DescendantRemoving:Connect(markDirty))
+
+	-- ---- right: selected item ----
+	local RX = LW + 10
+	local RW = W - RX - 10
+	local selName = ui.WLabel(win, "Nothing selected", RX, 46, RW, 22, 16, WHITE, FONT_B)
+	local selInfo = ui.WLabel(win, "Pick something in the tree", RX, 68, RW, 16, 11, C_DIM)
+	local props = New("ScrollingFrame", { Position = UDim2.fromOffset(RX, 130), Size = UDim2.fromOffset(RW, H - 140), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 5, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, win)
+	New("UICorner", { CornerRadius = UDim.new(0, 6) }, props)
+	New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, props)
+	local status = ui.WLabel(win, "", RX, 112, RW, 14, 11, C_DIM)
+	local function say(t, good) status.Text = t; status.TextColor3 = good == false and Color3.fromRGB(255, 105, 105) or C_DIM end
+
+	local function fmt(v)
+		local t = typeof(v)
+		if t == "string" then return v
+		elseif t == "number" then return tostring(math.floor(v * 1000 + 0.5) / 1000)
+		elseif t == "Color3" then return ("%d, %d, %d"):format(math.floor(v.R * 255 + 0.5), math.floor(v.G * 255 + 0.5), math.floor(v.B * 255 + 0.5))
+		elseif t == "Vector3" then return ("%.3f, %.3f, %.3f"):format(v.X, v.Y, v.Z)
+		elseif t == "Vector2" then return ("%.3f, %.3f"):format(v.X, v.Y)
+		elseif t == "Instance" then return v:GetFullName()
+		elseif t == "CFrame" then local p = v.Position; return ("%.2f, %.2f, %.2f (cframe)"):format(p.X, p.Y, p.Z)
+		elseif t == "UDim2" then return ("{%g, %g}, {%g, %g}"):format(v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset)
+		end
+		return tostring(v)
+	end
+	local function parse(cur, text)
+		local t = typeof(cur)
+		local nums = {}
+		for n in text:gmatch("-?%d+%.?%d*e?-?%d*") do nums[#nums + 1] = tonumber(n) end
+		if t == "string" then return text
+		elseif t == "number" then return tonumber(text)
+		elseif t == "boolean" then local l = text:lower(); return l == "true" or l == "1" or l == "yes"
+		elseif t == "Vector3" and #nums >= 3 then return Vector3.new(nums[1], nums[2], nums[3])
+		elseif t == "Vector2" and #nums >= 2 then return Vector2.new(nums[1], nums[2])
+		elseif t == "Color3" and #nums >= 3 then return Color3.fromRGB(nums[1], nums[2], nums[3])
+		elseif t == "UDim2" and #nums >= 4 then return UDim2.new(nums[1], nums[2], nums[3], nums[4])
+		elseif t == "UDim" and #nums >= 2 then return UDim.new(nums[1], nums[2])
+		elseif t == "CFrame" and #nums >= 3 then return CFrame.new(nums[1], nums[2], nums[3])
+		elseif t == "BrickColor" then return BrickColor.new(text)
+		elseif t == "EnumItem" then
+			for _, it in ipairs(cur.EnumType:GetEnumItems()) do
+				if it.Name:lower() == text:lower() then return it end
+			end
+		end
+		return nil
+	end
+	local function propNames(inst)
+		local cls = inst.ClassName
+		if EX.propCache[cls] then return EX.propCache[cls] end
+		local seen, out = {}, {}
+		for cname, c in pairs(ui.Ed.DB) do
+			local ok, isa = pcall(inst.IsA, inst, cname)
+			if ok and isa then
+				for w in c.P:gmatch("%S+") do if not seen[w] then seen[w] = true; out[#out + 1] = w end end
+			end
+		end
+		table.sort(out)
+		EX.propCache[cls] = out
+		return out
+	end
+
+	local valueLabels = {}
+	refreshProps = function()
+		for _, c in ipairs(props:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+		table.clear(valueLabels)
+		local inst = EX.sel
+		if not inst or not inst.Parent and inst ~= game then
+			selName.Text, selInfo.Text = "Nothing selected", "Pick something in the tree"
+			return
+		end
+		selName.Text = inst.Name
+		selInfo.Text = inst.ClassName .. "  -  " .. #inst:GetChildren() .. " children"
+		local order = 0
+		local function header(text)
+			order += 1
+			New("TextLabel", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, Text = "  " .. text, Font = FONT_B, TextSize = 11, TextColor3 = C_DIM, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = order }, props)
+		end
+		local function row(name, getVal, setVal)
+			local okV, v = pcall(getVal)
+			if not okV then return end
+			order += 1
+			local f = New("Frame", { Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, LayoutOrder = order }, props)
+			New("TextLabel", { Position = UDim2.fromOffset(8, 0), Size = UDim2.new(0.42, -8, 1, 0), BackgroundTransparency = 1, Text = name, Font = FONT, TextSize = 12, TextColor3 = C_LIGHT, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, f)
+			local vb = New("TextButton", { Position = UDim2.fromScale(0.42, 0), Size = UDim2.new(0.58, -6, 1, 0), BackgroundTransparency = 1, AutoButtonColor = false, Text = fmt(v), Font = FONT, TextSize = 12, TextColor3 = typeof(v) == "boolean" and (v and Color3.fromRGB(110, 210, 130) or Color3.fromRGB(255, 120, 120)) or WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, f)
+			New("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = Color3.fromRGB(26, 26, 34), BorderSizePixel = 0 }, f)
+			valueLabels[#valueLabels + 1] = { lbl = vb, get = getVal, editing = false }
+			local rec = valueLabels[#valueLabels]
+			vb.MouseButton1Click:Connect(function()
+				if not setVal then return end
+				local cur = getVal()
+				if typeof(cur) == "boolean" then
+					local ok = pcall(setVal, not cur)
+					if not ok then say("Could not change " .. name, false) end
+					rec.refresh()
+					return
+				end
+				if typeof(cur) == "Instance" or typeof(cur) == "nil" then return end
+				rec.editing = true
+				local tb = New("TextBox", { Position = vb.Position, Size = vb.Size, BackgroundColor3 = C_HEAD, BorderSizePixel = 0, ClearTextOnFocus = false, Text = fmt(cur), Font = FONT, TextSize = 12, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3 }, f)
+				New("UIPadding", { PaddingLeft = UDim.new(0, 4) }, tb)
+				tb:CaptureFocus()
+				tb.FocusLost:Connect(function(enter)
+					rec.editing = false
+					if enter then
+						local nv = parse(cur, tb.Text)
+						if nv == nil then say("Can't read that value for " .. name, false)
+						else
+							local ok = pcall(setVal, nv)
+							say(ok and ("Set " .. name) or ("The game won't let " .. name .. " change"), ok)
+						end
+					end
+					tb:Destroy()
+					rec.refresh()
+				end)
+			end)
+			function rec.refresh()
+				local ok, nv = pcall(getVal)
+				if ok and not rec.editing then
+					vb.Text = fmt(nv)
+					if typeof(nv) == "boolean" then vb.TextColor3 = nv and Color3.fromRGB(110, 210, 130) or Color3.fromRGB(255, 120, 120) end
+				end
+			end
+		end
+		header("PROPERTIES")
+		for _, name in ipairs(propNames(inst)) do
+			row(name, function() return inst[name] end, function(v) inst[name] = v end)
+		end
+		local okA, attrs = pcall(inst.GetAttributes, inst)
+		if okA and next(attrs) then
+			header("ATTRIBUTES")
+			local keys = {}
+			for k in pairs(attrs) do keys[#keys + 1] = k end
+			table.sort(keys)
+			for _, k in ipairs(keys) do row(k, function() return inst:GetAttribute(k) end, function(v) inst:SetAttribute(k, v) end) end
+		end
+	end
+	selectInst = function(inst)
+		EX.sel = inst
+		refreshProps()
+		render()
+	end
+
+	-- ---- actions ----
+	local AW = math.floor((RW - 12) / 4)
+	local function act(label, i, j, cb) ui.WBtn(win, label, RX + (i - 1) * (AW + 4), 88 + (j - 1) * 0, AW, 22, cb) end
+	local function need() if EX.sel then return EX.sel end say("Pick something first", false) end
+	act("Copy Path", 1, 1, function()
+		local s = need(); if not s then return end
+		if setclipboard then setclipboard(ui.PathOf(s)); say("Copied the path", true) else say("This executor has no setclipboard", false) end
+	end)
+	act("Clone", 2, 1, function()
+		local s = need(); if not s then return end
+		local ok, c = pcall(function() local c = s:Clone(); c.Parent = s.Parent; return c end)
+		say(ok and c and "Cloned" or "Could not clone that", ok and c ~= nil); dirty = true
+	end)
+	act("Delete", 3, 1, function()
+		local s = need(); if not s then return end
+		local ok = pcall(function() s:Destroy() end)
+		if ok then EX.sel = nil; refreshProps() end
+		say(ok and "Deleted" or "Could not delete that", ok); dirty = true
+	end)
+	act("Go To", 4, 1, function()
+		local s = need(); if not s then return end
+		local r = Root()
+		local okT = pcall(function()
+			local cf = s:IsA("BasePart") and s.CFrame or (s:IsA("Model") and s:GetPivot())
+			if not cf or not r then error("no") end
+			r.CFrame = cf + Vector3.new(0, 4, 0)
+		end)
+		say(okT and "Teleported" or "That has no position to go to", okT)
+	end)
+
+	-- ---- loop ----
+	table.insert(EX.conns, RunService.Heartbeat:Connect(function()
+		local now = os.clock()
+		if dirty and now - lastScan > 0.2 then
+			dirty = false; lastScan = now
+			flatten(); render()
+			if EX.sel and not EX.sel.Parent then EX.sel = nil; refreshProps() end
+		end
+		if now - (EX.valT or 0) > 0.5 then
+			EX.valT = now
+			for _, r in ipairs(valueLabels) do if r.refresh then r.refresh() end end
+		end
+	end))
+	flatten(); render()
+end
+Module{ Name = "Zenith Explorer", Category = "Utility", Desc = "A game explorer like Studio's. Browse every service and object in the game, search by name or class, and click one to see and edit its properties and attributes. Copy its path, clone it, delete it or teleport to it.",
+	OnEnable = function(m) ui.EX.mod = m; ui.EX.Build() end,
+	OnDisable = function(m) ui.EX.Destroy() end }
+
+----------------------------------------------------------------------
+-- Remote Spy: logs what the game's remotes are sent, and lets you copy, replay, ignore or block them
+----------------------------------------------------------------------
+ui.RS = { log = {}, ignored = {}, blocked = {}, active = false }
+function ui.RS.Install()
+	local RS = ui.RS
+	if RS.hooked then return true end
+	if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then return false end
+	local old
+	local queue = RS.queue or {}
+	RS.queue = queue
+	local ok = pcall(function()
+		old = hookmetamethod(game, "__namecall", (newcclosure or function(f) return f end)(function(self, ...)
+			local method = getnamecallmethod()
+			if RS.active and (method == "FireServer" or method == "InvokeServer") then
+				local cn = typeof(self) == "Instance" and self.ClassName
+				if cn == "RemoteEvent" or cn == "RemoteFunction" or cn == "UnreliableRemoteEvent" then
+					if not (checkcaller and checkcaller() and not RS.logOwn) and not RS.ignored[self] then
+						queue[#queue + 1] = { remote = self, method = method, args = table.pack(...), t = os.clock() }
+						if #queue > 400 then table.remove(queue, 1) end
+					end
+					if RS.blocked[self] then return nil end
+				end
+			end
+			return old(self, ...)
+		end))
+	end)
+	RS.hooked = ok
+	return ok
+end
+function ui.RS.Destroy()
+	local RS = ui.RS
+	RS.active = false
+	if RS.win then RS.win:Destroy(); RS.win = nil end
+	for _, c in ipairs(RS.conns or {}) do c:Disconnect() end
+	RS.conns = nil
+end
+function ui.RS.Build()
+	local RS = ui.RS
+	if RS.win then return end
+	local win, W, H = ui.NewWindow("ZenithRemoteSpy", "Remote Spy", 820, 480, function()
+		if RS.mod then SetEnabled(RS.mod, false) else ui.RS.Destroy() end
+	end)
+	RS.win, RS.conns = win, {}
+	local LW = math.floor(W * 0.38)
+	local groups, order, selR, selCall = {}, {}, nil, nil
+	local rebuildList, showCall
+
+	local list = New("ScrollingFrame", { Position = UDim2.fromOffset(10, 48), Size = UDim2.fromOffset(LW - 10, H - 100), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 5, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, win)
+	New("UICorner", { CornerRadius = UDim.new(0, 6) }, list)
+	New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) }, list)
+	New("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, list)
+	local status = ui.WLabel(win, "Waiting for remotes...", 10, H - 46, LW - 10, 14, 11, C_DIM)
+	ui.WBtn(win, "Clear", 10, H - 30, 70, 22, function() groups, order, selR, selCall = {}, {}, nil, nil; table.clear(RS.log); rebuildList(); showCall(nil) end)
+	local pauseB
+	pauseB = ui.WBtn(win, "Pause", 86, H - 30, 70, 22, function()
+		RS.paused = not RS.paused
+		pauseB.Text = RS.paused and "Resume" or "Pause"
+	end)
+
+	local RX = LW + 10
+	local RW = W - RX - 10
+	local title = ui.WLabel(win, "Select a remote", RX, 46, RW, 20, 15, WHITE, FONT_B)
+	local sub = ui.WLabel(win, "", RX, 66, RW, 14, 11, C_DIM)
+	local code = New("TextBox", { Position = UDim2.fromOffset(RX, 88), Size = UDim2.fromOffset(RW, H - 160), BackgroundColor3 = C_SET, BorderSizePixel = 0, ClearTextOnFocus = false, MultiLine = true, TextEditable = false, TextWrapped = true, Font = Enum.Font.Code, TextSize = 12, TextColor3 = Color3.fromRGB(204, 204, 204), TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "" }, win)
+	New("UICorner", { CornerRadius = UDim.new(0, 6) }, code)
+	New("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingTop = UDim.new(0, 6), PaddingRight = UDim.new(0, 8) }, code)
+
+	local function callCode(g, c)
+		local parts = {}
+		for i = 1, c.args.n do parts[i] = ui.Ser(c.args[i]) end
+		return ui.PathOf(g.remote) .. ":" .. c.method .. "(" .. table.concat(parts, ", ") .. ")"
+	end
+	showCall = function(c)
+		selCall = c
+		if not selR then title.Text, sub.Text, code.Text = "Select a remote", "", "" return end
+		local g = groups[selR]
+		title.Text = selR.Name
+		sub.Text = selR.ClassName .. "  -  " .. g.count .. " calls" .. (RS.blocked[selR] and "  -  BLOCKED" or "") .. (RS.ignored[selR] and "  -  IGNORED" or "")
+		c = c or g.calls[#g.calls]
+		selCall = c
+		code.Text = c and callCode(g, c) or ""
+	end
+	local function selectedGroup() return selR and groups[selR] end
+	ui.WBtn(win, "Copy Code", RX, H - 66, 90, 24, function()
+		if selCall and selectedGroup() and setclipboard then setclipboard(callCode(selectedGroup(), selCall)); status.Text = "Copied" end
+	end)
+	ui.WBtn(win, "Run Again", RX + 96, H - 66, 90, 24, function()
+		local g = selectedGroup()
+		if not (g and selCall) then return end
+		RS.logOwn = true
+		local old = RS.active
+		RS.active = false
+		task.spawn(function()
+			local ok, err = pcall(function() g.remote[selCall.method](g.remote, table.unpack(selCall.args, 1, selCall.args.n)) end)
+			RS.active = old
+			status.Text = ok and "Sent again" or ("Failed: " .. tostring(err))
+		end)
+	end)
+	ui.WBtn(win, "Ignore", RX + 192, H - 66, 70, 24, function()
+		if selR then RS.ignored[selR] = not RS.ignored[selR] or nil; showCall(selCall) end
+	end)
+	ui.WBtn(win, "Block", RX + 268, H - 66, 70, 24, function()
+		if selR then RS.blocked[selR] = not RS.blocked[selR] or nil; showCall(selCall) end
+	end)
+	ui.WBtn(win, "Copy Path", RX + 344, H - 66, 90, 24, function()
+		if selR and setclipboard then setclipboard(ui.PathOf(selR)); status.Text = "Copied the path" end
+	end)
+
+	local rowsGui = {}
+	rebuildList = function()
+		for _, r in pairs(rowsGui) do r:Destroy() end
+		table.clear(rowsGui)
+		for i, r in ipairs(order) do
+			local g = groups[r]
+			local b = New("TextButton", { Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = (selR == r) and C_ROWHOV or C_ROW, BorderSizePixel = 0, AutoButtonColor = false, Text = "", LayoutOrder = i }, list)
+			New("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
+			New("TextLabel", { Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -60, 1, 0), BackgroundTransparency = 1, Text = (r.ClassName == "RemoteFunction" and "[F] " or "[E] ") .. r.Name, Font = FONT, TextSize = 12, TextColor3 = RS.ignored[r] and C_DIM or WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, b)
+			New("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 0), Size = UDim2.fromOffset(46, 24), BackgroundTransparency = 1, Text = tostring(g.count), Font = FONT_B, TextSize = 11, TextColor3 = RS.blocked[r] and Color3.fromRGB(255, 105, 105) or C_DIM, TextXAlignment = Enum.TextXAlignment.Right }, b)
+			b.MouseButton1Click:Connect(function() selR = r; rebuildList(); showCall(nil) end)
+			rowsGui[i] = b
+		end
+	end
+
+	local dirtyList = false
+	table.insert(RS.conns, RunService.Heartbeat:Connect(function()
+		local q = RS.queue
+		if not q or #q == 0 then return end
+		if RS.paused then table.clear(q) return end
+		local cap = (RS.mod and RS.mod.Values["Calls Kept"]) or 50
+		for i = 1, math.min(#q, 40) do
+			local c = table.remove(q, 1)
+			local g = groups[c.remote]
+			if not g then
+				g = { remote = c.remote, calls = {}, count = 0 }
+				groups[c.remote] = g
+				order[#order + 1] = c.remote
+				dirtyList = true
+			end
+			g.count += 1
+			g.calls[#g.calls + 1] = c
+			if #g.calls > cap then table.remove(g.calls, 1) end
+			if selR == c.remote then showCall(nil) end
+		end
+		dirtyList = true
+	end))
+	local last = 0
+	table.insert(RS.conns, RunService.Heartbeat:Connect(function()
+		if dirtyList and os.clock() - last > 0.4 then
+			dirtyList, last = false, os.clock()
+			rebuildList()
+			status.Text = #order .. " remotes seen"
+		end
+	end))
+end
+Module{ Name = "Remote Spy", Category = "Utility", Desc = "Watches the remotes your client sends (FireServer and InvokeServer) and lists each one with its arguments. Copy a call as code, send it again, ignore a noisy remote or block one. Needs an executor that supports hookmetamethod.",
+	Settings = { Slider("Calls Kept", 10, 200, 10, 50, "How many recent calls are remembered for each remote.") },
+	OnEnable = function(m)
+		ui.RS.mod = m
+		if not ui.RS.Install() then
+			ui.Notify("Remote Spy needs hookmetamethod, which your executor doesn't have", false)
+			task.defer(function() SetEnabled(m, false) end)
+			return
+		end
+		ui.RS.active, ui.RS.paused = true, false
+		ui.RS.Build()
+	end,
+	OnDisable = function(m) ui.RS.Destroy() end }
+
+----------------------------------------------------------------------
+-- Macros: record keys and clicks, add waits, commands and module toggles, play them back, bind them to a key
+----------------------------------------------------------------------
+ui.MC = { macros = {}, dir = ui.Dir .. "/Macros" }
+function ui.MC.Load()
+	local MC = ui.MC
+	MC.macros = {}
+	if not ui.CanFS or type(listfiles) ~= "function" then return end
+	pcall(function()
+		for _, f in ipairs(listfiles(MC.dir)) do
+			local nm = tostring(f):match("([^/\\]+)%.json$")
+			if nm then
+				local ok, d = pcall(function() return game:GetService("HttpService"):JSONDecode(readfile(f)) end)
+				if ok and type(d) == "table" and type(d.steps) == "table" then MC.macros[#MC.macros + 1] = { name = nm, steps = d.steps, bind = d.bind, loops = d.loops or 1 } end
+			end
+		end
+	end)
+	table.sort(MC.macros, function(a, b) return a.name:lower() < b.name:lower() end)
+end
+function ui.MC.Save(mac)
+	if not ui.CanFS then return ui.Notify("Saving macros needs file functions", false) end
+	pcall(function() if not isfolder(ui.MC.dir) then makefolder(ui.MC.dir) end end)
+	ui.WriteFile(ui.MC.dir .. "/" .. mac.name .. ".json", game:GetService("HttpService"):JSONEncode({ steps = mac.steps, bind = mac.bind, loops = mac.loops }))
+end
+function ui.MC.Describe(s)
+	if s.t == "key" then return (s.down and "Press " or "Release ") .. s.key
+	elseif s.t == "mouse" then return (s.down and "Mouse down " or "Mouse up ") .. (s.btn == 2 and "right" or "left") .. " at " .. math.floor(s.x or 0) .. ", " .. math.floor(s.y or 0)
+	elseif s.t == "wait" then return ("Wait %.2fs"):format(s.s or 0)
+	elseif s.t == "cmd" then return "Command: " .. tostring(s.text)
+	elseif s.t == "mod" then return (s.state == "on" and "Turn on " or s.state == "off" and "Turn off " or "Toggle ") .. tostring(s.name)
+	end
+	return tostring(s.t)
+end
+-- runs a command exactly as if it was typed in chat, whether or not the ChatCommands module is on
+function ui.MC.Cmd(text)
+	local cm = ui.FindModule("chatcommands")
+	if not cm then return ui.Notify("Chat commands are not available", false) end
+	local pf = cm.Values.Prefix
+	if type(pf) ~= "string" or pf == "" then pf = ";" end
+	ui.RunCommand(pf .. text:gsub("^%s*[;!%.:%-%$%?,']", ""), cm)
+end
+function ui.MC.Play(mac, onDone)
+	local MC = ui.MC
+	if MC.playing then return ui.Notify("A macro is already playing", false) end
+	local VIM = game:GetService("VirtualInputManager")
+	MC.playing = { stop = false }
+	local run = MC.playing
+	task.spawn(function()
+		local loops = mac.loops or 1
+		local n = 0
+		repeat
+			n += 1
+			for _, s in ipairs(mac.steps) do
+				if run.stop then break end
+				if s.t == "wait" then
+					local left = (s.s or 0) / math.max(0.1, MC.speed or 1)
+					while left > 0 and not run.stop do local d = math.min(left, 0.1); task.wait(d); left -= d end
+				elseif s.t == "key" then
+					local ok, kc = pcall(function() return Enum.KeyCode[s.key] end)
+					if ok and kc then pcall(function() VIM:SendKeyEvent(s.down, kc, false, game) end) end
+				elseif s.t == "mouse" then
+					pcall(function() VIM:SendMouseButtonEvent(s.x or 0, s.y or 0, (s.btn or 1) - 1, s.down, game, 0) end)
+				elseif s.t == "cmd" then
+					ui.MC.Cmd(tostring(s.text))
+				elseif s.t == "mod" then
+					local m = ui.FindModule(tostring(s.name))
+					if m then
+						if s.state == "on" then SetEnabled(m, true) elseif s.state == "off" then SetEnabled(m, false) else ToggleModule(m) end
+					end
+				end
+			end
+		until run.stop or (loops > 0 and n >= loops)
+		MC.playing = nil
+		if onDone then onDone() end
+	end)
+end
+function ui.MC.Stop() if ui.MC.playing then ui.MC.playing.stop = true end end
+function ui.MC.Destroy()
+	local MC = ui.MC
+	MC.Stop()
+	MC.recording = nil
+	if MC.win then MC.win:Destroy(); MC.win = nil end
+	for _, c in ipairs(MC.conns or {}) do c:Disconnect() end
+	MC.conns = nil
+end
+function ui.MC.Build()
+	local MC = ui.MC
+	if MC.win then return end
+	ui.MC.Load()
+	local win, W, H = ui.NewWindow("ZenithMacros", "Macros", 820, 470, function()
+		if MC.mod then SetEnabled(MC.mod, false) else ui.MC.Destroy() end
+	end)
+	MC.win, MC.conns = win, {}
+	local LW = math.floor(W * 0.34)
+	local selM
+	local drawList, drawSteps, say
+	local nameBox = ui.WBox(win, 10, 48, LW - 76, 26, "New macro name")
+	local status = ui.WLabel(win, "", 10, H - 22, W - 20, 14, 11, C_DIM)
+	say = function(t, good) status.Text = t; status.TextColor3 = good == false and Color3.fromRGB(255, 105, 105) or C_DIM end
+	ui.WBtn(win, "Create", LW - 60, 48, 60, 26, function()
+		local nm = nameBox.Text:gsub("[^%w _%-]", ""):gsub("^%s+", ""):gsub("%s+$", "")
+		if nm == "" then return say("Type a name first", false) end
+		for _, m in ipairs(MC.macros) do if m.name == nm then selM = m; drawList(); drawSteps() return say("That name is taken", false) end end
+		local mac = { name = nm, steps = {}, loops = 1 }
+		MC.macros[#MC.macros + 1] = mac
+		table.sort(MC.macros, function(a, b) return a.name:lower() < b.name:lower() end)
+		selM = mac
+		nameBox.Text = ""
+		ui.MC.Save(mac); drawList(); drawSteps()
+	end)
+	local list = New("ScrollingFrame", { Position = UDim2.fromOffset(10, 80), Size = UDim2.fromOffset(LW - 10, H - 106), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 5, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, win)
+	New("UICorner", { CornerRadius = UDim.new(0, 6) }, list)
+	New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) }, list)
+	New("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, list)
+
+	local RX = LW + 10
+	local RW = W - RX - 10
+	local title = ui.WLabel(win, "Pick or create a macro", RX, 46, RW - 4, 20, 15, WHITE, FONT_B)
+	local steps = New("ScrollingFrame", { Position = UDim2.fromOffset(RX, 110), Size = UDim2.fromOffset(RW, H - 200), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 5, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, win)
+	New("UICorner", { CornerRadius = UDim.new(0, 6) }, steps)
+	New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, steps)
+	New("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 2), PaddingRight = UDim.new(0, 4) }, steps)
+
+	-- row 1: play / record / loops / bind
+	local playB, recB, bindB, loopB
+	local function refreshBtns()
+		if playB then playB.Text = MC.playing and "Stop" or "Play" end
+		if recB then recB.Text = MC.recording and "Stop Recording" or "Record" end
+		if loopB and selM then loopB.Text = "Loops: " .. ((selM.loops or 1) == 0 and "forever" or selM.loops or 1) end
+		if bindB and selM then bindB.Text = MC.binding and "Press a key..." or ("Bind: " .. (selM.bind or "none")) end
+	end
+	playB = ui.WBtn(win, "Play", RX, 72, 70, 26, function()
+		if MC.playing then ui.MC.Stop() return end
+		if not selM or #selM.steps == 0 then return say("Nothing to play yet", false) end
+		ui.MC.Play(selM, function() refreshBtns(); say("Finished", true) end)
+		refreshBtns()
+	end)
+	recB = ui.WBtn(win, "Record", RX + 76, 72, 110, 26, function()
+		if not selM then return say("Pick a macro first", false) end
+		if MC.recording then
+			MC.recording = nil
+			ui.MC.Save(selM); drawSteps(); say("Saved " .. #selM.steps .. " steps", true)
+		else
+			MC.recording = { mac = selM, last = os.clock() }
+			say("Recording. Press keys and click in the game. Press the Record button again to stop.", true)
+		end
+		refreshBtns()
+	end)
+	loopB = ui.WBtn(win, "Loops: 1", RX + 192, 72, 110, 26, function()
+		if not selM then return end
+		local order = { 1, 2, 3, 5, 10, 0 }
+		local i = table.find(order, selM.loops or 1) or 0
+		selM.loops = order[i % #order + 1]
+		ui.MC.Save(selM); refreshBtns()
+	end)
+	bindB = ui.WBtn(win, "Bind: none", RX + 308, 72, 130, 26, function()
+		if not selM then return end
+		if selM.bind and not MC.binding then selM.bind = nil; ui.MC.Save(selM); refreshBtns() return end
+		MC.binding = true; refreshBtns()
+	end)
+
+	-- row 2 (bottom): manual steps
+	local by = H - 84
+	local waitBox = ui.WBox(win, RX, by, 60, 24, "secs")
+	ui.WBtn(win, "+ Wait", RX + 64, by, 60, 24, function()
+		if not selM then return end
+		local n = tonumber(waitBox.Text)
+		if not n or n < 0 then return say("Type seconds like 0.5", false) end
+		table.insert(selM.steps, { t = "wait", s = n }); ui.MC.Save(selM); drawSteps()
+	end)
+	local cmdBox = ui.WBox(win, RX + 132, by, 150, 24, "command, e.g. fly")
+	ui.WBtn(win, "+ Command", RX + 286, by, 80, 24, function()
+		if not selM or cmdBox.Text == "" then return end
+		table.insert(selM.steps, { t = "cmd", text = cmdBox.Text }); ui.MC.Save(selM); drawSteps()
+	end)
+	local modBox = ui.WBox(win, RX + 372, by, 120, 24, "module name")
+	ui.WBtn(win, "+ Toggle", RX + 496, by, 66, 24, function()
+		if not selM then return end
+		local m = ui.FindModule(modBox.Text)
+		if not m then return say("No module called that", false) end
+		table.insert(selM.steps, { t = "mod", name = m.Name, state = "toggle" }); ui.MC.Save(selM); drawSteps()
+	end)
+	ui.WBtn(win, "Delete Macro", RX, by + 30, 100, 24, function()
+		if not selM then return end
+		pcall(function() if delfile then delfile(MC.dir .. "/" .. selM.name .. ".json") end end)
+		table.remove(MC.macros, table.find(MC.macros, selM))
+		selM = nil; drawList(); drawSteps()
+	end)
+	ui.WBtn(win, "Clear Steps", RX + 106, by + 30, 90, 24, function()
+		if not selM then return end
+		selM.steps = {}; ui.MC.Save(selM); drawSteps()
+	end)
+
+	drawSteps = function()
+		for _, c in ipairs(steps:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+		if not selM then title.Text = "Pick or create a macro" refreshBtns() return end
+		title.Text = selM.name .. "  (" .. #selM.steps .. " steps)"
+		for i, s in ipairs(selM.steps) do
+			if i > 400 then break end
+			local f = New("Frame", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, LayoutOrder = i }, steps)
+			New("TextLabel", { Position = UDim2.fromOffset(6, 0), Size = UDim2.new(1, -30, 1, 0), BackgroundTransparency = 1, Text = i .. ".  " .. ui.MC.Describe(s), Font = FONT, TextSize = 12, TextColor3 = (s.t == "wait") and C_DIM or WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, f)
+			local x = New("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -4, 0, 0), Size = UDim2.fromOffset(20, 20), BackgroundTransparency = 1, Text = "x", Font = FONT_B, TextSize = 12, TextColor3 = C_DIM }, f)
+			x.MouseButton1Click:Connect(function() table.remove(selM.steps, i); ui.MC.Save(selM); drawSteps() end)
+		end
+		refreshBtns()
+	end
+	drawList = function()
+		for _, c in ipairs(list:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+		if #MC.macros == 0 then
+			New("TextLabel", { Size = UDim2.new(1, -4, 0, 60), BackgroundTransparency = 1, Text = "No macros yet. Type a name above and press Create, then Record.", Font = FONT, TextSize = 12, TextColor3 = C_DIM, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top }, list)
+		end
+		for i, m in ipairs(MC.macros) do
+			local b = New("TextButton", { Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = (selM == m) and C_ROWHOV or C_ROW, BorderSizePixel = 0, AutoButtonColor = false, Text = "", LayoutOrder = i }, list)
+			New("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
+			New("TextLabel", { Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -60, 1, 0), BackgroundTransparency = 1, Text = m.name, Font = FONT, TextSize = 12, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, b)
+			New("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 0), Size = UDim2.fromOffset(48, 24), BackgroundTransparency = 1, Text = m.bind or "", Font = FONT_B, TextSize = 11, TextColor3 = C_DIM, TextXAlignment = Enum.TextXAlignment.Right }, b)
+			b.MouseButton1Click:Connect(function() selM = m; drawList(); drawSteps() end)
+		end
+	end
+
+	-- recording and bound keys
+	table.insert(MC.conns, UIS.InputBegan:Connect(function(i, gp)
+		if MC.binding and i.UserInputType == Enum.UserInputType.Keyboard then
+			MC.binding = nil
+			if i.KeyCode ~= Enum.KeyCode.Escape and selM then selM.bind = i.KeyCode.Name; ui.MC.Save(selM) end
+			refreshBtns(); drawList()
+			return
+		end
+		if UIS:GetFocusedTextBox() then return end
+		local rec = MC.recording
+		if rec then
+			local now = os.clock()
+			local dt = now - rec.last
+			if dt > 0.03 then table.insert(rec.mac.steps, { t = "wait", s = math.floor(dt * 100 + 0.5) / 100 }) end
+			rec.last = now
+			if i.UserInputType == Enum.UserInputType.Keyboard then
+				table.insert(rec.mac.steps, { t = "key", key = i.KeyCode.Name, down = true })
+			elseif i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.MouseButton2 then
+				local p = UIS:GetMouseLocation()
+				table.insert(rec.mac.steps, { t = "mouse", btn = i.UserInputType == Enum.UserInputType.MouseButton2 and 2 or 1, down = true, x = p.X, y = p.Y })
+			end
+			return
+		end
+		if i.UserInputType == Enum.UserInputType.Keyboard and not gp then
+			for _, m in ipairs(MC.macros) do
+				if m.bind == i.KeyCode.Name then
+					if MC.playing then ui.MC.Stop() else ui.MC.Play(m, refreshBtns) end
+					refreshBtns()
+					break
+				end
+			end
+		end
+	end))
+	table.insert(MC.conns, UIS.InputEnded:Connect(function(i)
+		local rec = MC.recording
+		if not rec or UIS:GetFocusedTextBox() then return end
+		local now = os.clock()
+		local dt = now - rec.last
+		if i.UserInputType == Enum.UserInputType.Keyboard then
+			if dt > 0.03 then table.insert(rec.mac.steps, { t = "wait", s = math.floor(dt * 100 + 0.5) / 100 }) end
+			rec.last = now
+			table.insert(rec.mac.steps, { t = "key", key = i.KeyCode.Name, down = false })
+		elseif i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.MouseButton2 then
+			if dt > 0.03 then table.insert(rec.mac.steps, { t = "wait", s = math.floor(dt * 100 + 0.5) / 100 }) end
+			rec.last = now
+			local p = UIS:GetMouseLocation()
+			table.insert(rec.mac.steps, { t = "mouse", btn = i.UserInputType == Enum.UserInputType.MouseButton2 and 2 or 1, down = false, x = p.X, y = p.Y })
+		end
+	end))
+	drawList(); drawSteps(); refreshBtns()
+end
+Module{ Name = "Macros", Category = "Utility", Desc = "Record your keys and clicks, add waits, chat commands and module toggles, then play the macro back, loop it and bind it to a key. Commands cover every module, so a macro can do anything Zenith can. Saved in Zenith/Macros. Bound macros keep working while this module is on.",
+	Settings = { Slider("Speed", 0.5, 4, 0.5, 1, "How fast waits play back. 2 is twice as fast.") },
+	OnChanged = function(m) ui.MC.speed = m.Values.Speed end,
+	OnEnable = function(m) ui.MC.mod = m; ui.MC.speed = m.Values.Speed; ui.MC.Build() end,
+	OnDisable = function(m) ui.MC.Destroy() end }
 
 Module{ Name = "Waypoints", Category = "Utility", Passive = true, NoSave = true, Desc = "Ten waypoint slots for the game you are in. Name them, save your position, and teleport back. They are kept per game in their own file, separate from your config.",
 	Settings = {
@@ -5456,6 +6414,41 @@ end
 function ui.PL.Copy(text, what)
 	if setclipboard then pcall(setclipboard, text); ui.Notify(what .. " copied", true) else ui.Notify("Your executor can't copy to the clipboard", false) end
 end
+function ui.PL.FlingTo(p)
+	local PL = ui.PL
+	if PL.flinging then return end
+	local tr, r = p.Character and p.Character:FindFirstChild("HumanoidRootPart"), Root()
+	if not tr or not r then ui.Notify("They have no character right now", false) return end
+	PL.flinging = true
+	local home = r.CFrame
+	local t0 = os.clock()
+	local c1, c2
+	c1 = Conn(RunService.Heartbeat, function()
+		local t, rr = p.Character and p.Character:FindFirstChild("HumanoidRootPart"), Root()
+		if not t or not rr or os.clock() - t0 > 2.5 then return end
+		rr.CFrame = t.CFrame
+		rr.AssemblyLinearVelocity = Vector3.new(1e5, 1e5, 1e5)
+		rr.AssemblyAngularVelocity = Vector3.new(1e5, 1e5, 1e5)
+	end)
+	c2 = Conn(RunService.RenderStepped, function()
+		local rr = Root()
+		if rr and os.clock() - t0 <= 2.5 then rr.AssemblyLinearVelocity = Vector3.zero; rr.AssemblyAngularVelocity = Vector3.zero end
+	end)
+	task.delay(2.6, function()
+		c1:Disconnect(); c2:Disconnect()
+		local rr = Root()
+		if rr then rr.AssemblyLinearVelocity = Vector3.zero; rr.AssemblyAngularVelocity = Vector3.zero; rr.CFrame = home end
+		PL.flinging = false
+	end)
+end
+ui.CmdHooks.fling = function(words)
+	if tonumber(words[1]) then return false end
+	local p = ui.FindPlayer(words[1])
+	if not p or p == LP then ui.Notify("No player matches '" .. tostring(words[1]) .. "'", false) return true end
+	ui.PL.FlingTo(p)
+	ui.Notify("Flinging " .. p.DisplayName, true)
+	return true
+end
 function ui.PL.Actions(u)
 	local PL = ui.PL
 	for _, c in ipairs(PL.acts:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
@@ -5497,32 +6490,7 @@ function ui.PL.Actions(u)
 				if nh and Camera.CameraSubject ~= nh then Camera.CameraSubject = nh end
 			end))
 		end)
-		add("Fling", function()
-			if PL.flinging then return end
-			local tr, r = p.Character and p.Character:FindFirstChild("HumanoidRootPart"), Root()
-			if not tr or not r then ui.Notify("They have no character right now", false) return end
-			PL.flinging = true
-			local home = r.CFrame
-			local t0 = os.clock()
-			local c1, c2
-			c1 = Conn(RunService.Heartbeat, function()
-				local t, rr = p.Character and p.Character:FindFirstChild("HumanoidRootPart"), Root()
-				if not t or not rr or os.clock() - t0 > 2.5 then return end
-				rr.CFrame = t.CFrame
-				rr.AssemblyLinearVelocity = Vector3.new(1e5, 1e5, 1e5)
-				rr.AssemblyAngularVelocity = Vector3.new(1e5, 1e5, 1e5)
-			end)
-			c2 = Conn(RunService.RenderStepped, function()
-				local rr = Root()
-				if rr and os.clock() - t0 <= 2.5 then rr.AssemblyLinearVelocity = Vector3.zero; rr.AssemblyAngularVelocity = Vector3.zero end
-			end)
-			task.delay(2.6, function()
-				c1:Disconnect(); c2:Disconnect()
-				local rr = Root()
-				if rr then rr.AssemblyLinearVelocity = Vector3.zero; rr.AssemblyAngularVelocity = Vector3.zero; rr.CFrame = home end
-				PL.flinging = false
-			end)
-		end)
+		add("Fling", function() ui.PL.FlingTo(p) end)
 	end
 	add("Copy Username", function() ui.PL.Copy(u.name, "Username") end)
 	add("Copy User ID", function() ui.PL.Copy(tostring(u.id), "User ID") end)
@@ -7943,35 +8911,50 @@ local function BuildModuleRow(m, parent, showCat, idx, zref)
 	end
 	AddPainter(btn, paint, m)
 
-	local rows = 0
+	-- the settings rows are only built the first time a module is expanded (hundreds of widgets less at startup)
+	local nRows = #(m.Settings or {})
+	if not m.Passive then nRows += m.Action and 1 or 2 end
+	local fullH = nRows * SETH
 	for _, s in ipairs(m.Settings or {}) do
-		rows += 1
-		local row
-		if s.Type == "Slider" then row = SliderRow(m, s, setFrame, rows)
-		elseif s.Type == "Mode" then row = ModeRow(m, s, setFrame, rows)
-		elseif s.Type == "Color" then row = ColorRow(m, s, setFrame, rows)
-		elseif s.Type == "Button" then row = ButtonRow(m, s, setFrame, rows)
-		elseif s.Type == "Text" then row = ui.TextRow(m, s, setFrame, rows)
-		elseif s.Type == "Key" then row = ui.KeyRow(m, s, setFrame, rows)
-		elseif s.Type == "Header" then row = ui.HeaderRow(m, s, setFrame, rows)
-		else row = ToggleRow(m, s, setFrame, rows) end
-		if s.Type ~= "Header" then ui.AddHover(row, function() return ui.HoverText(m.Name .. ": " .. s.Name, s.Desc) end, zref) end
-	end
-	if not m.Passive then
-		rows += 1
-		local row = BindRow(m, setFrame, rows)
-		ui.AddHover(row, function()
-			return ui.HoverText(m.Name .. ": Bind", "Sets a key that " .. (m.Action and "runs" or "toggles") .. " this module.")
-		end, zref)
-		if not m.Action then
-			rows += 1
-			local mrow = BindModeRow(m, setFrame, rows)
-			ui.AddHover(mrow, function()
-				return ui.HoverText(m.Name .. ": Bind Mode", "Toggle switches it on and off with the key, Hold keeps it on only while the key is down.")
-			end, zref)
+		-- a list that depends on the game must be settled now, not when the row is first drawn
+		if s.Type == "Mode" and type(s.Options) == "function" then
+			local o = s.Options()
+			if not table.find(o, m.Values[s.Name]) then m.Values[s.Name] = o[1] end
 		end
 	end
-	local fullH = rows * SETH
+	local built = false
+	local function buildSettings()
+		if built then return end
+		built = true
+		local rows = 0
+		for _, s in ipairs(m.Settings or {}) do
+			rows += 1
+			local row
+			if s.Type == "Slider" then row = SliderRow(m, s, setFrame, rows)
+			elseif s.Type == "Mode" then row = ModeRow(m, s, setFrame, rows)
+			elseif s.Type == "Color" then row = ColorRow(m, s, setFrame, rows)
+			elseif s.Type == "Button" then row = ButtonRow(m, s, setFrame, rows)
+			elseif s.Type == "Text" then row = ui.TextRow(m, s, setFrame, rows)
+			elseif s.Type == "Key" then row = ui.KeyRow(m, s, setFrame, rows)
+			elseif s.Type == "Header" then row = ui.HeaderRow(m, s, setFrame, rows)
+			else row = ToggleRow(m, s, setFrame, rows) end
+			if s.Type ~= "Header" then ui.AddHover(row, function() return ui.HoverText(m.Name .. ": " .. s.Name, s.Desc) end, zref) end
+		end
+		if not m.Passive then
+			rows += 1
+			local row = BindRow(m, setFrame, rows)
+			ui.AddHover(row, function()
+				return ui.HoverText(m.Name .. ": Bind", "Sets a key that " .. (m.Action and "runs" or "toggles") .. " this module.")
+			end, zref)
+			if not m.Action then
+				rows += 1
+				local mrow = BindModeRow(m, setFrame, rows)
+				ui.AddHover(mrow, function()
+					return ui.HoverText(m.Name .. ": Bind Mode", "Toggle switches it on and off with the key, Hold keeps it on only while the key is down.")
+				end, zref)
+			end
+		end
+	end
 
 	ui.AddHover(btn, function() return ui.HoverText(m.Name, m.Desc) end, zref, function(on) hover = on; paint() end)
 
@@ -7980,6 +8963,7 @@ local function BuildModuleRow(m, parent, showCat, idx, zref)
 		expanded = not expanded
 		if expTween then expTween:Cancel() end
 		if expanded then
+			buildSettings()
 			setFrame.Visible = true
 			expTween = TweenService:Create(setFrame, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Size = UDim2.new(1, 0, 0, fullH) })
 		else
