@@ -1473,27 +1473,50 @@ Module{ Name = "Blink", Category = "Player", Desc = "Pauses what the server sees
 
 -- Fling: your physics body is given an enormous velocity for the physics step only, and your real velocity is put back
 -- before anything is drawn. You move and look completely normal, but anyone who touches you is thrown away.
-Module{ Name = "Fling", Category = "Player", Desc = "While it is on, anyone who touches you gets flung away. You move and look completely normal.",
+-- a short, strong shove on whatever root part is passed in, using a real physics constraint
+-- instead of racing AssemblyLinearVelocity against the engine's own per-frame movement updates.
+-- that race was the bug: it fired every frame whether or not anyone was touching you, so it fought
+-- your own humanoid the instant you walked or jumped. a constraint is solved continuously for as
+-- long as it's enabled, so it survives whatever your own movement is doing that frame.
+function ui.FlingBurst(root, dir, power, ms)
+	if not root or not root.Parent then return end
+	local att = root:FindFirstChild("ZenithFlingAttach") or New("Attachment", { Name = "ZenithFlingAttach" }, root)
+	local lv = root:FindFirstChild("ZenithFlingForce")
+	if not lv then lv = New("LinearVelocity", { Name = "ZenithFlingForce", Attachment0 = att, RelativeTo = Enum.ActuatorRelativeTo.World, MaxForce = 0, Enabled = false }, root) end
+	if dir.Magnitude < 0.01 then dir = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5) end
+	lv.VectorVelocity = dir.Unit * power + Vector3.new(0, power * 0.6, 0)
+	lv.MaxForce = 1e8
+	lv.Enabled = true
+	task.delay((ms or 150) / 1000, function()
+		if lv.Parent then lv.Enabled = false; lv.MaxForce = 0 end
+	end)
+end
+Module{ Name = "Fling", Category = "Player", Desc = "While it is on, anyone who touches you gets flung away. You move and look completely normal, even while walking or jumping.",
 	Settings = { Slider("Power", 1000, 100000, 1000, 10000, "How hard people are launched. Higher flings farther but is harder on your own connection.") },
 	OnEnable = function(m)
-		m._vel = Vector3.zero
-		-- physics: right after the game updates, give the body a huge velocity
-		Hook(m, RunService.Heartbeat, function()
+		m._last = {}
+		local function hook()
 			local r = Root(); if not r then return end
-			m._vel = r.AssemblyLinearVelocity
-			r.AssemblyLinearVelocity = m._vel * m.Values.Power + Vector3.new(0, m.Values.Power, 0)
-		end)
-		-- before drawing and before the next physics step, put your real velocity back
-		Hook(m, RunService.RenderStepped, function()
-			local r = Root(); if r then r.AssemblyLinearVelocity = m._vel end
-		end)
-		Hook(m, RunService.Stepped, function()
-			local r = Root(); if r then r.AssemblyLinearVelocity = m._vel + Vector3.new(0, 0.1, 0) end
-		end)
+			Hook(m, r.Touched, function(hit)
+				if not hit or not hit.Parent then return end
+				local char = hit:FindFirstAncestorOfClass("Model")
+				if not char or char == LP.Character then return end
+				local hum = char:FindFirstChildOfClass("Humanoid")
+				if not hum then return end
+				local now = os.clock()
+				if m._last[char] and now - m._last[char] < 0.4 then return end
+				m._last[char] = now
+				local rr = Root(); if not rr then return end
+				ui.FlingBurst(rr, rr.Position - hit.Position, m.Values.Power)
+			end)
+		end
+		hook()
+		Hook(m, LP.CharacterAdded, function() task.wait(0.6) hook() end)
 	end,
 	OnDisable = function(m)
 		local r = Root()
-		if r and m._vel then r.AssemblyLinearVelocity = m._vel end
+		local lv = r and r:FindFirstChild("ZenithFlingForce")
+		if lv then lv.Enabled = false end
 	end }
 
 Module{ Name = "AntiFling", Category = "Player", Desc = "Stops other players from flinging you: their bodies stop colliding with yours, and any sudden launch or spin is cancelled.",
@@ -5083,29 +5106,71 @@ end
 ----------------------------------------------------------------------
 -- Zenith Explorer: the game tree on the left, the selected thing's properties on the right
 ----------------------------------------------------------------------
+----------------------------------------------------------------------
+-- Zenith Explorer: docks to the right edge like Dex. Tree on top, properties below, remote firing included.
+----------------------------------------------------------------------
 ui.EX = { expanded = {}, propCache = {} }
 function ui.EX.Destroy()
 	local EX = ui.EX
+	ui.RightReserve = 0
+	pcall(ui.Layout, true)
 	if EX.win then EX.win:Destroy(); EX.win = nil end
+	if EX.tab then EX.tab:Destroy(); EX.tab = nil end
 	for _, c in ipairs(EX.conns or {}) do c:Disconnect() end
 	EX.conns, EX.sel = nil, nil
 end
 function ui.EX.Build()
 	local EX = ui.EX
 	if EX.win then return end
-	local win, W, H = ui.NewWindow("ZenithExplorer", "Zenith Explorer", 860, 500, function()
+	EX.conns = {}
+	local DOCK_W = 320
+	local vp = Camera.ViewportSize
+	if vp.X < 400 then vp = Vector2.new(1280, 720) end
+	local H = math.min(620, vp.Y - 40)
+
+	-- the panel itself, stuck to the right edge
+	local win = New("Frame", { Name = "ZenithExplorer", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(DOCK_W, H), BackgroundColor3 = Color3.fromRGB(18, 18, 25), BorderSizePixel = 0, ClipsDescendants = true, ZIndex = 55 }, ui.Gui)
+	local wstroke = New("UIStroke", { Thickness = 1.5, Transparency = 0.35 }, win)
+	AddPainter(wstroke, function() wstroke.Color = Accent(0.2) end)
+	EX.win = win
+	local W = DOCK_W
+
+	local function updateReserve()
+		ui.RightReserve = win.Visible and DOCK_W + 8 or 0
+		pcall(ui.Layout, true)
+	end
+
+	-- header
+	local head = New("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = Color3.fromRGB(13, 13, 19), BorderSizePixel = 0 }, win)
+	New("TextLabel", { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -40, 1, 0), BackgroundTransparency = 1, Text = "Zenith Explorer", Font = FONT_B, TextSize = 14, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left }, head)
+	local x = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(22, 22), BackgroundTransparency = 1, Text = "X", Font = FONT_B, TextSize = 13, TextColor3 = C_LIGHT }, head)
+	x.MouseButton1Click:Connect(function()
 		if EX.mod then SetEnabled(EX.mod, false) else ui.EX.Destroy() end
 	end)
-	EX.win, EX.conns = win, {}
-	local RH = 20
-	local LW = math.floor(W * 0.46)
-	local flat, dirty, search = {}, true, ""
-	local list, canvas, rows, render, refreshProps, selectInst
+	ui.StyleLine(New("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0 }, head), 0, head)
 
-	-- ---- left: search + tree ----
-	local box = ui.WBox(win, 10, 48, LW - 70, 28, "Search by name or class")
-	ui.WBtn(win, "Refresh", LW - 54, 48, 54, 28, function() dirty = true end)
-	list = New("ScrollingFrame", { Position = UDim2.fromOffset(10, 82), Size = UDim2.fromOffset(LW - 10, H - 92), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 5, CanvasSize = UDim2.new(), ElasticBehavior = Enum.ElasticBehavior.Never }, win)
+	-- a slim tab on the screen edge, right above the panel, to collapse it without turning the module off
+	local tab = New("TextButton", { Name = "ZenithExplorerTab", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, -H / 2 - 12), Size = UDim2.fromOffset(18, 48), BackgroundColor3 = Color3.fromRGB(13, 13, 19), BorderSizePixel = 0, Text = ">", Font = FONT_B, TextSize = 13, TextColor3 = WHITE, ZIndex = 55 }, ui.Gui)
+	New("UICorner", { CornerRadius = UDim.new(0, 6) }, tab)
+	EX.tab = tab
+	local collapsed = false
+	local function setCollapsed(c)
+		collapsed = c
+		win.Visible = not c
+		tab.Text = c and "<" or ">"
+		updateReserve()
+	end
+	tab.MouseButton1Click:Connect(function() setCollapsed(not collapsed) end)
+
+	local TREE_H = math.floor((H - 34) * 0.46)
+	local flat, dirty, search = {}, true, ""
+	local list, render, refreshProps, selectInst
+	local RH = 20
+
+	-- ---- search + tree ----
+	local box = ui.WBox(win, 10, 42, W - 76, 26, "Search by name or class")
+	ui.WBtn(win, "Go", W - 60, 42, 50, 26, function() dirty = true end)
+	list = New("ScrollingFrame", { Position = UDim2.fromOffset(10, 74), Size = UDim2.fromOffset(W - 20, TREE_H), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), ElasticBehavior = Enum.ElasticBehavior.Never }, win)
 	New("UICorner", { CornerRadius = UDim.new(0, 6) }, list)
 
 	local function badge(inst)
@@ -5114,12 +5179,17 @@ function ui.EX.Build()
 		if is("Model") then return "M", Color3.fromRGB(170, 140, 255) end
 		if is("BasePart") then return "P", Color3.fromRGB(100, 170, 255) end
 		if is("Folder") then return "F", Color3.fromRGB(240, 200, 90) end
+		if is("LocalScript") then return "Ls", Color3.fromRGB(110, 220, 220) end
 		if is("LuaSourceContainer") then return "S", Color3.fromRGB(110, 220, 220) end
-		if is("RemoteEvent") or is("RemoteFunction") or is("BindableEvent") or is("BindableFunction") or inst.ClassName == "UnreliableRemoteEvent" then return "R", Color3.fromRGB(255, 130, 130) end
+		if is("RemoteEvent") or inst.ClassName == "UnreliableRemoteEvent" then return "Re", Color3.fromRGB(255, 130, 130) end
+		if is("RemoteFunction") then return "Rf", Color3.fromRGB(255, 160, 130) end
+		if is("BindableEvent") or is("BindableFunction") then return "B", Color3.fromRGB(255, 180, 150) end
 		if is("GuiObject") or is("LayerCollector") then return "U", Color3.fromRGB(255, 160, 100) end
 		if is("Humanoid") then return "H", Color3.fromRGB(255, 120, 190) end
 		if is("ValueBase") then return "V", Color3.fromRGB(190, 190, 120) end
 		if is("Sound") then return "A", Color3.fromRGB(150, 220, 150) end
+		if is("Light") then return "L", Color3.fromRGB(255, 230, 150) end
+		if is("Constraint") or is("JointInstance") then return "J", Color3.fromRGB(180, 160, 255) end
 		if inst.Parent == game then return "*", Color3.fromRGB(180, 180, 200) end
 		return "o", C_DIM
 	end
@@ -5156,14 +5226,14 @@ function ui.EX.Build()
 	local function makeRow(n)
 		local b = New("TextButton", { Size = UDim2.new(1, -4, 0, RH), BackgroundColor3 = C_ROWHOV, BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false, Text = "" }, list)
 		local arrow = New("TextLabel", { Size = UDim2.fromOffset(14, RH), BackgroundTransparency = 1, Font = FONT_B, TextSize = 11, TextColor3 = C_LIGHT }, b)
-		local bd = New("TextLabel", { Size = UDim2.fromOffset(14, RH), BackgroundTransparency = 1, Font = FONT_B, TextSize = 12 }, b)
+		local bd = New("TextLabel", { Size = UDim2.fromOffset(20, RH), BackgroundTransparency = 1, Font = FONT_B, TextSize = 11 }, b)
 		local nm = New("TextLabel", { Size = UDim2.new(1, -60, 1, 0), BackgroundTransparency = 1, Font = FONT, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, b)
 		local row = { b = b, arrow = arrow, bd = bd, nm = nm }
 		b.MouseButton1Click:Connect(function()
 			local node = row.node
 			if not node then return end
 			local mx = ui.MousePos().X - b.AbsolutePosition.X
-			local ax = 4 + node.depth * 14
+			local ax = 4 + node.depth * 12
 			if mx >= ax - 2 and mx <= ax + 14 and node.has then
 				EX.expanded[node.inst] = not EX.expanded[node.inst] or nil
 				dirty = true
@@ -5190,14 +5260,14 @@ function ui.EX.Build()
 				node.has = okK and #kids > 0
 				row.b.Visible = true
 				row.b.Position = UDim2.fromOffset(0, (first + n - 2) * RH + 2)
-				local ax = 4 + node.depth * 14
+				local ax = 4 + node.depth * 12
 				row.arrow.Position = UDim2.fromOffset(ax, 0)
 				row.arrow.Text = node.has and (EX.expanded[inst] and "v" or ">") or ""
 				local ch, col = badge(inst)
-				row.bd.Position = UDim2.fromOffset(ax + 16, 0)
+				row.bd.Position = UDim2.fromOffset(ax + 15, 0)
 				row.bd.Text, row.bd.TextColor3 = ch, col
-				row.nm.Position = UDim2.fromOffset(ax + 34, 0)
-				row.nm.Size = UDim2.new(1, -(ax + 38), 1, 0)
+				row.nm.Position = UDim2.fromOffset(ax + 15 + #ch * 7 + 6, 0)
+				row.nm.Size = UDim2.new(1, -(ax + 21 + #ch * 7), 1, 0)
 				local okN, name = pcall(function() return inst.Name end)
 				row.nm.Text = okN and name or "?"
 				row.b.BackgroundTransparency = (EX.sel == inst) and 0.2 or 1
@@ -5210,22 +5280,64 @@ function ui.EX.Build()
 	end
 	table.insert(EX.conns, list:GetPropertyChangedSignal("CanvasPosition"):Connect(render))
 	table.insert(EX.conns, list:GetPropertyChangedSignal("AbsoluteSize"):Connect(render))
-	box:GetPropertyChangedSignal("Text"):Connect(function() search = box.Text; dirty = true end)
+
+	-- typing only queues a search after you pause for a moment, and a live search doesn't get
+	-- knocked into a full game-wide rescan every time something in the game is made or destroyed
+	local searchTok = 0
+	box:GetPropertyChangedSignal("Text"):Connect(function()
+		searchTok += 1
+		local tk = searchTok
+		task.delay(0.28, function()
+			if tk == searchTok and box.Parent then search = box.Text; dirty = true end
+		end)
+	end)
 	local lastScan = 0
-	local function markDirty() dirty = true end
+	local function markDirty() if search == "" then dirty = true end end
 	table.insert(EX.conns, game.DescendantAdded:Connect(markDirty))
 	table.insert(EX.conns, game.DescendantRemoving:Connect(markDirty))
 
-	-- ---- right: selected item ----
-	local RX = LW + 10
-	local RW = W - RX - 10
-	local selName = ui.WLabel(win, "Nothing selected", RX, 46, RW, 22, 16, WHITE, FONT_B)
-	local selInfo = ui.WLabel(win, "Pick something in the tree", RX, 68, RW, 16, 11, C_DIM)
-	local props = New("ScrollingFrame", { Position = UDim2.fromOffset(RX, 130), Size = UDim2.fromOffset(RW, H - 140), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 5, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, win)
+	-- ---- properties (and remote firing) ----
+	local PY = 74 + TREE_H + 8
+	local PH = H - PY - 8
+	local selName = ui.WLabel(win, "Nothing selected", 10, PY, W - 20, 20, 15, WHITE, FONT_B)
+	local selInfo = ui.WLabel(win, "Pick something in the tree", 10, PY + 20, W - 20, 14, 11, C_DIM)
+	local status = ui.WLabel(win, "", 10, PY + 34, W - 20, 14, 11, C_DIM)
+	local function say(t, good) status.Text = t; status.TextColor3 = good == false and Color3.fromRGB(255, 105, 105) or C_DIM end
+
+	-- actions row: 2x2 so it fits the narrower panel
+	local AW = math.floor((W - 24) / 2)
+	local function act(label, i, j, cb) ui.WBtn(win, label, 10 + (i - 1) * (AW + 4), PY + 50 + (j - 1) * 24, AW, 21, cb) end
+	local function need() if EX.sel then return EX.sel end say("Pick something first", false) end
+	act("Copy Path", 1, 1, function()
+		local s = need(); if not s then return end
+		if setclipboard then setclipboard(ui.PathOf(s)); say("Copied the path", true) else say("This executor has no setclipboard", false) end
+	end)
+	act("Clone", 2, 1, function()
+		local s = need(); if not s then return end
+		local ok, c = pcall(function() local c = s:Clone(); c.Parent = s.Parent; return c end)
+		say(ok and c and "Cloned" or "Could not clone that", ok and c ~= nil); dirty = true
+	end)
+	act("Delete", 1, 2, function()
+		local s = need(); if not s then return end
+		local ok = pcall(function() s:Destroy() end)
+		if ok then EX.sel = nil; refreshProps() end
+		say(ok and "Deleted" or "Could not delete that", ok); dirty = true
+	end)
+	act("Teleport To", 2, 2, function()
+		local s = need(); if not s then return end
+		local r = Root()
+		local okT = pcall(function()
+			local cf = s:IsA("BasePart") and s.CFrame or (s:IsA("Model") and s:GetPivot())
+			if not cf or not r then error("no") end
+			r.CFrame = cf + Vector3.new(0, 4, 0)
+		end)
+		say(okT and "Teleported" or "That has no position to go to", okT)
+	end)
+
+	local PROPY = PY + 100
+	local props = New("ScrollingFrame", { Position = UDim2.fromOffset(10, PROPY), Size = UDim2.fromOffset(W - 20, math.max(40, PH - 100)), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, win)
 	New("UICorner", { CornerRadius = UDim.new(0, 6) }, props)
 	New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, props)
-	local status = ui.WLabel(win, "", RX, 112, RW, 14, 11, C_DIM)
-	local function say(t, good) status.Text = t; status.TextColor3 = good == false and Color3.fromRGB(255, 105, 105) or C_DIM end
 
 	local function fmt(v)
 		local t = typeof(v)
@@ -5274,6 +5386,43 @@ function ui.EX.Build()
 		table.sort(out)
 		EX.propCache[cls] = out
 		return out
+	end
+
+	-- turns "1, 2, true, hi there, nil" into real Lua values for firing a remote
+	local function parseArgs(text)
+		local args, buf, depth, instr = {}, {}, 0, nil
+		local function flush()
+			local t = table.concat(buf):gsub("^%s+", ""):gsub("%s+$", "")
+			table.clear(buf)
+			if t == "" then return end
+			local l = t:lower()
+			if t:sub(1, 1) == '"' and t:sub(-1) == '"' then args[#args + 1] = t:sub(2, -2)
+			elseif l == "nil" then args[#args + 1] = nil; args.n = (args.n or #args) -- keep the slot
+			elseif l == "true" then args[#args + 1] = true
+			elseif l == "false" then args[#args + 1] = false
+			elseif l == "me" then args[#args + 1] = LP
+			elseif tonumber(t) then args[#args + 1] = tonumber(t)
+			elseif t:match("^Vector3%.new%(") then
+				local a, b, c = t:match("%(([%-%d%.]+)%s*,%s*([%-%d%.]+)%s*,%s*([%-%d%.]+)%)")
+				args[#args + 1] = a and Vector3.new(tonumber(a), tonumber(b), tonumber(c)) or t
+			else
+				local p = ui.FindPlayer(t)
+				args[#args + 1] = p or t
+			end
+		end
+		for i = 1, #text do
+			local c = text:sub(i, i)
+			if instr then
+				buf[#buf + 1] = c
+				if c == instr then instr = nil end
+			elseif c == '"' or c == "'" then instr = c; buf[#buf + 1] = '"'
+			elseif c == "(" then depth += 1; buf[#buf + 1] = c
+			elseif c == ")" then depth -= 1; buf[#buf + 1] = c
+			elseif c == "," and depth == 0 then flush()
+			else buf[#buf + 1] = c end
+		end
+		flush()
+		return args
 	end
 
 	local valueLabels = {}
@@ -5338,6 +5487,36 @@ function ui.EX.Build()
 				end
 			end
 		end
+		-- remotes and bindables get a fire/invoke box above their properties
+		if inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") or inst:IsA("BindableEvent") or inst:IsA("BindableFunction") or inst.ClassName == "UnreliableRemoteEvent" then
+			order += 1
+			local f = New("Frame", { Size = UDim2.new(1, 0, 0, 54), BackgroundTransparency = 1, LayoutOrder = order }, props)
+			local argBox = New("TextBox", { Position = UDim2.fromOffset(8, 2), Size = UDim2.new(1, -16, 0, 24), BackgroundColor3 = C_HEAD, BorderSizePixel = 0, ClearTextOnFocus = false, Font = FONT, TextSize = 12, TextColor3 = WHITE, PlaceholderText = "arguments, e.g. 1, \"hi\", true, me", PlaceholderColor3 = C_DIM, TextXAlignment = Enum.TextXAlignment.Left }, f)
+			New("UICorner", { CornerRadius = UDim.new(0, 4) }, argBox)
+			New("UIPadding", { PaddingLeft = UDim.new(0, 6) }, argBox)
+			local remote, invokable = inst, inst:IsA("RemoteFunction") or inst:IsA("BindableFunction")
+			local isBindable = inst:IsA("BindableEvent") or inst:IsA("BindableFunction")
+			local label = isBindable and (invokable and "Invoke" or "Fire") or (invokable and "Invoke Server" or "Fire Server")
+			local btn = New("TextButton", { Position = UDim2.fromOffset(8, 28), Size = UDim2.new(1, -16, 0, 22), BackgroundColor3 = C_ROW, BorderSizePixel = 0, AutoButtonColor = false, Text = label, Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, f)
+			New("UICorner", { CornerRadius = UDim.new(0, 4) }, btn)
+			btn.MouseEnter:Connect(function() btn.BackgroundColor3 = C_ROWHOV end)
+			btn.MouseLeave:Connect(function() btn.BackgroundColor3 = C_ROW end)
+			btn.MouseButton1Click:Connect(function()
+				local args = parseArgs(argBox.Text)
+				local ok, result = pcall(function()
+					if isBindable then
+						if invokable then return remote:Invoke(table.unpack(args, 1, args.n or #args)) end
+						remote:Fire(table.unpack(args, 1, args.n or #args))
+					else
+						if invokable then return remote:InvokeServer(table.unpack(args, 1, args.n or #args)) end
+						remote:FireServer(table.unpack(args, 1, args.n or #args))
+					end
+				end)
+				if not ok then say("Failed: " .. tostring(result), false)
+				elseif invokable then say("Got back: " .. ui.Ser(result), true)
+				else say("Fired", true) end
+			end)
+		end
 		header("PROPERTIES")
 		for _, name in ipairs(propNames(inst)) do
 			row(name, function() return inst[name] end, function(v) inst[name] = v end)
@@ -5357,40 +5536,12 @@ function ui.EX.Build()
 		render()
 	end
 
-	-- ---- actions ----
-	local AW = math.floor((RW - 12) / 4)
-	local function act(label, i, j, cb) ui.WBtn(win, label, RX + (i - 1) * (AW + 4), 88 + (j - 1) * 0, AW, 22, cb) end
-	local function need() if EX.sel then return EX.sel end say("Pick something first", false) end
-	act("Copy Path", 1, 1, function()
-		local s = need(); if not s then return end
-		if setclipboard then setclipboard(ui.PathOf(s)); say("Copied the path", true) else say("This executor has no setclipboard", false) end
-	end)
-	act("Clone", 2, 1, function()
-		local s = need(); if not s then return end
-		local ok, c = pcall(function() local c = s:Clone(); c.Parent = s.Parent; return c end)
-		say(ok and c and "Cloned" or "Could not clone that", ok and c ~= nil); dirty = true
-	end)
-	act("Delete", 3, 1, function()
-		local s = need(); if not s then return end
-		local ok = pcall(function() s:Destroy() end)
-		if ok then EX.sel = nil; refreshProps() end
-		say(ok and "Deleted" or "Could not delete that", ok); dirty = true
-	end)
-	act("Go To", 4, 1, function()
-		local s = need(); if not s then return end
-		local r = Root()
-		local okT = pcall(function()
-			local cf = s:IsA("BasePart") and s.CFrame or (s:IsA("Model") and s:GetPivot())
-			if not cf or not r then error("no") end
-			r.CFrame = cf + Vector3.new(0, 4, 0)
-		end)
-		say(okT and "Teleported" or "That has no position to go to", okT)
-	end)
-
 	-- ---- loop ----
 	table.insert(EX.conns, RunService.Heartbeat:Connect(function()
 		local now = os.clock()
-		if dirty and now - lastScan > 0.2 then
+		local gate = search ~= "" and 1 or 0.2
+		if search ~= "" and now - lastScan > 3 then dirty = true end
+		if dirty and now - lastScan > gate then
 			dirty = false; lastScan = now
 			flatten(); render()
 			if EX.sel and not EX.sel.Parent then EX.sel = nil; refreshProps() end
@@ -5401,10 +5552,12 @@ function ui.EX.Build()
 		end
 	end))
 	flatten(); render()
+	updateReserve()
 end
-Module{ Name = "Zenith Explorer", Category = "Utility", Desc = "A game explorer like Studio's. Browse every service and object in the game, search by name or class, and click one to see and edit its properties and attributes. Copy its path, clone it, delete it or teleport to it.",
+Module{ Name = "Zenith Explorer", Category = "Utility", Desc = "A game explorer like Studio's, docked to the right edge. Browse every service and object in the game, search by name or class, and click one to see and edit its properties and attributes. Fire or invoke a selected RemoteEvent, RemoteFunction, BindableEvent or BindableFunction with your own arguments. Copy its path, clone it, delete it or teleport to it.",
 	OnEnable = function(m) ui.EX.mod = m; ui.EX.Build() end,
 	OnDisable = function(m) ui.EX.Destroy() end }
+
 
 ----------------------------------------------------------------------
 -- Remote Spy: logs what the game's remotes are sent, and lets you copy, replay, ignore or block them
@@ -6421,24 +6574,33 @@ function ui.PL.FlingTo(p)
 	if not tr or not r then ui.Notify("They have no character right now", false) return end
 	PL.flinging = true
 	local home = r.CFrame
-	local t0 = os.clock()
-	local c1, c2
-	c1 = Conn(RunService.Heartbeat, function()
-		local t, rr = p.Character and p.Character:FindFirstChild("HumanoidRootPart"), Root()
-		if not t or not rr or os.clock() - t0 > 2.5 then return end
-		rr.CFrame = t.CFrame
-		rr.AssemblyLinearVelocity = Vector3.new(1e5, 1e5, 1e5)
-		rr.AssemblyAngularVelocity = Vector3.new(1e5, 1e5, 1e5)
-	end)
-	c2 = Conn(RunService.RenderStepped, function()
+	local launched = false
+	local conn
+	conn = Conn(RunService.Heartbeat, function()
+		if launched then return end
+		local t = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
 		local rr = Root()
-		if rr and os.clock() - t0 <= 2.5 then rr.AssemblyLinearVelocity = Vector3.zero; rr.AssemblyAngularVelocity = Vector3.zero end
+		if not t or not rr then return end
+		launched = true
+		-- step just onto them so the physics solver actually sees an overlap, then burst once;
+		-- no more teleporting every frame, which is what made this feel slow
+		rr.CFrame = t.CFrame * CFrame.new(0, 0, 1.5)
+		ui.FlingBurst(rr, rr.Position - t.Position, 15000, 220)
+		task.delay(0.26, function()
+			if conn then conn:Disconnect() end
+			local rr2 = Root()
+			if rr2 and rr2.Parent then rr2.CFrame = home end
+			PL.flinging = false
+		end)
 	end)
-	task.delay(2.6, function()
-		c1:Disconnect(); c2:Disconnect()
-		local rr = Root()
-		if rr then rr.AssemblyLinearVelocity = Vector3.zero; rr.AssemblyAngularVelocity = Vector3.zero; rr.CFrame = home end
-		PL.flinging = false
+	task.delay(1, function()
+		if PL.flinging and not launched then
+			if conn then conn:Disconnect() end
+			local rr2 = Root()
+			if rr2 and rr2.Parent then rr2.CFrame = home end
+			PL.flinging = false
+			ui.Notify("Couldn't reach them to fling", false)
+		end
 	end)
 end
 ui.CmdHooks.fling = function(words)
@@ -8188,10 +8350,12 @@ function ui.Layout(force)
 		local left, bottom = c:find("Left") ~= nil, c:find("Bottom") ~= nil
 		local y = cur(c)
 		f.AnchorPoint = Vector2.new(left and 0 or 1, bottom and 1 or 0)
-		f.Position = UDim2.new(left and 0 or 1, left and mx or -mx, bottom and 1 or 0, bottom and -y or y)
+		f.Position = UDim2.new(left and 0 or 1, left and mx or -(mx + RR), bottom and 1 or 0, bottom and -y or y)
 		return y
 	end
+	local RR = ui.RightReserve or 0
 	local wmh = G:FindFirstChild("WatermarkHolder")
+	if wmh then wmh.Position = UDim2.new(1, -6 - RR, 0, 6) end
 	local wm = wmh and wmh:FindFirstChild("Watermark")
 	if wm and wm.Visible then stack["Top Right"] = 6 + wm.AbsoluteSize.Y end
 	local tg = G:FindFirstChild("ZenithTabGui")
