@@ -1471,30 +1471,15 @@ Module{ Name = "Blink", Category = "Player", Desc = "Pauses what the server sees
 		if m._mark then m._mark:Destroy(); m._mark = nil end
 	end }
 
--- Fling: your physics body is given an enormous velocity for the physics step only, and your real velocity is put back
--- before anything is drawn. You move and look completely normal, but anyone who touches you is thrown away.
--- a short, strong shove on whatever root part is passed in, using a real physics constraint
--- instead of racing AssemblyLinearVelocity against the engine's own per-frame movement updates.
--- that race was the bug: it fired every frame whether or not anyone was touching you, so it fought
--- your own humanoid the instant you walked or jumped. a constraint is solved continuously for as
--- long as it's enabled, so it survives whatever your own movement is doing that frame.
-function ui.FlingBurst(root, dir, power, ms)
-	if not root or not root.Parent then return end
-	local att = root:FindFirstChild("ZenithFlingAttach") or New("Attachment", { Name = "ZenithFlingAttach" }, root)
-	local lv = root:FindFirstChild("ZenithFlingForce")
-	if not lv then lv = New("LinearVelocity", { Name = "ZenithFlingForce", Attachment0 = att, RelativeTo = Enum.ActuatorRelativeTo.World, MaxForce = 0, Enabled = false }, root) end
-	if dir.Magnitude < 0.01 then dir = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5) end
-	lv.VectorVelocity = dir.Unit * power + Vector3.new(0, power * 0.6, 0)
-	lv.MaxForce = 1e8
-	lv.Enabled = true
-	task.delay((ms or 150) / 1000, function()
-		if lv.Parent then lv.Enabled = false; lv.MaxForce = 0 end
-	end)
-end
+-- Fling: for a brief window after a touch, your body is given an enormous velocity, but that velocity is
+-- zeroed again every single frame before your own movement is updated or anything is drawn - so the only
+-- place the huge number is ever read from is Roblox's own contact solver, resolving the collision with
+-- whoever touched you. You never see or feel it, on foot, jumping, or otherwise, because it never survives
+-- long enough to move you.
 Module{ Name = "Fling", Category = "Player", Desc = "While it is on, anyone who touches you gets flung away. You move and look completely normal, even while walking or jumping.",
 	Settings = { Slider("Power", 1000, 100000, 1000, 10000, "How hard people are launched. Higher flings farther but is harder on your own connection.") },
 	OnEnable = function(m)
-		m._last = {}
+		m._until, m._dir, m._last = 0, Vector3.new(0, 1, 0), {}
 		local function hook()
 			local r = Root(); if not r then return end
 			Hook(m, r.Touched, function(hit)
@@ -1507,16 +1492,32 @@ Module{ Name = "Fling", Category = "Player", Desc = "While it is on, anyone who 
 				if m._last[char] and now - m._last[char] < 0.4 then return end
 				m._last[char] = now
 				local rr = Root(); if not rr then return end
-				ui.FlingBurst(rr, rr.Position - hit.Position, m.Values.Power)
+				local dir = rr.Position - hit.Position
+				if dir.Magnitude < 0.01 then dir = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5) end
+				m._dir = dir.Unit
+				m._until = now + 0.3
 			end)
 		end
 		hook()
 		Hook(m, LP.CharacterAdded, function() task.wait(0.6) hook() end)
+		Hook(m, RunService.Heartbeat, function()
+			if os.clock() >= m._until then return end
+			local r = Root(); if r then r.AssemblyLinearVelocity = m._dir * m.Values.Power + Vector3.new(0, m.Values.Power * 0.6, 0) end
+		end)
+		-- put your real velocity back before the camera or your own humanoid ever sees the spike
+		Hook(m, RunService.RenderStepped, function()
+			if os.clock() >= m._until then return end
+			local r = Root(); if r then r.AssemblyLinearVelocity = Vector3.zero end
+		end)
+		Hook(m, RunService.Stepped, function()
+			if os.clock() >= m._until then return end
+			local r = Root(); if r then r.AssemblyLinearVelocity = Vector3.zero end
+		end)
 	end,
 	OnDisable = function(m)
+		m._until = 0
 		local r = Root()
-		local lv = r and r:FindFirstChild("ZenithFlingForce")
-		if lv then lv.Enabled = false end
+		if r then r.AssemblyLinearVelocity = Vector3.zero end
 	end }
 
 Module{ Name = "AntiFling", Category = "Player", Desc = "Stops other players from flinging you: their bodies stop colliding with yours, and any sudden launch or spin is cancelled.",
@@ -5126,10 +5127,11 @@ function ui.EX.Build()
 	local DOCK_W = 320
 	local vp = Camera.ViewportSize
 	if vp.X < 400 then vp = Vector2.new(1280, 720) end
-	local H = math.min(620, vp.Y - 40)
+	local MARGIN = 10
+	local H = vp.Y - MARGIN * 2
 
-	-- the panel itself, stuck to the right edge
-	local win = New("Frame", { Name = "ZenithExplorer", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(DOCK_W, H), BackgroundColor3 = Color3.fromRGB(18, 18, 25), BorderSizePixel = 0, ClipsDescendants = true, ZIndex = 55 }, ui.Gui)
+	-- the panel itself, stuck to the right edge, filling the screen top to bottom like Dex does
+	local win = New("Frame", { Name = "ZenithExplorer", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, MARGIN), Size = UDim2.fromOffset(DOCK_W, H), BackgroundColor3 = Color3.fromRGB(18, 18, 25), BorderSizePixel = 0, ClipsDescendants = true, ZIndex = 55 }, ui.Gui)
 	local wstroke = New("UIStroke", { Thickness = 1.5, Transparency = 0.35 }, win)
 	AddPainter(wstroke, function() wstroke.Color = Accent(0.2) end)
 	EX.win = win
@@ -5149,8 +5151,8 @@ function ui.EX.Build()
 	end)
 	ui.StyleLine(New("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0 }, head), 0, head)
 
-	-- a slim tab on the screen edge, right above the panel, to collapse it without turning the module off
-	local tab = New("TextButton", { Name = "ZenithExplorerTab", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, -H / 2 - 12), Size = UDim2.fromOffset(18, 48), BackgroundColor3 = Color3.fromRGB(13, 13, 19), BorderSizePixel = 0, Text = ">", Font = FONT_B, TextSize = 13, TextColor3 = WHITE, ZIndex = 55 }, ui.Gui)
+	-- a slim tab on the screen edge, vertically centered, to collapse the panel without turning the module off
+	local tab = New("TextButton", { Name = "ZenithExplorerTab", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(18, 48), BackgroundColor3 = Color3.fromRGB(13, 13, 19), BorderSizePixel = 0, Text = ">", Font = FONT_B, TextSize = 13, TextColor3 = WHITE, ZIndex = 55 }, ui.Gui)
 	New("UICorner", { CornerRadius = UDim.new(0, 6) }, tab)
 	EX.tab = tab
 	local collapsed = false
@@ -5169,7 +5171,7 @@ function ui.EX.Build()
 
 	-- ---- search + tree ----
 	local box = ui.WBox(win, 10, 42, W - 76, 26, "Search by name or class")
-	ui.WBtn(win, "Go", W - 60, 42, 50, 26, function() dirty = true end)
+	ui.WBtn(win, "Go", W - 60, 42, 50, 26, function() search = box.Text; dirty = true end)
 	list = New("ScrollingFrame", { Position = UDim2.fromOffset(10, 74), Size = UDim2.fromOffset(W - 20, TREE_H), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), ElasticBehavior = Enum.ElasticBehavior.Never }, win)
 	New("UICorner", { CornerRadius = UDim.new(0, 6) }, list)
 
@@ -5389,25 +5391,29 @@ function ui.EX.Build()
 	end
 
 	-- turns "1, 2, true, hi there, nil" into real Lua values for firing a remote
+	-- returns args, n: n is the real argument count, since a "nil" argument leaves a hole a plain #args can't see
 	local function parseArgs(text)
-		local args, buf, depth, instr = {}, {}, 0, nil
+		if text:match("^%s*$") then return {}, 0 end
+		local args, n = {}, 0
+		local buf, depth, instr = {}, 0, nil
 		local function flush()
 			local t = table.concat(buf):gsub("^%s+", ""):gsub("%s+$", "")
 			table.clear(buf)
+			n += 1
 			if t == "" then return end
+			local q = t:sub(1, 1)
+			if (q == '"' or q == "'") and #t >= 2 and t:sub(-1) == q then args[n] = t:sub(2, -2) return end
 			local l = t:lower()
-			if t:sub(1, 1) == '"' and t:sub(-1) == '"' then args[#args + 1] = t:sub(2, -2)
-			elseif l == "nil" then args[#args + 1] = nil; args.n = (args.n or #args) -- keep the slot
-			elseif l == "true" then args[#args + 1] = true
-			elseif l == "false" then args[#args + 1] = false
-			elseif l == "me" then args[#args + 1] = LP
-			elseif tonumber(t) then args[#args + 1] = tonumber(t)
+			if l == "nil" then args[n] = nil
+			elseif l == "true" then args[n] = true
+			elseif l == "false" then args[n] = false
+			elseif l == "me" then args[n] = LP
+			elseif tonumber(t) then args[n] = tonumber(t)
 			elseif t:match("^Vector3%.new%(") then
 				local a, b, c = t:match("%(([%-%d%.]+)%s*,%s*([%-%d%.]+)%s*,%s*([%-%d%.]+)%)")
-				args[#args + 1] = a and Vector3.new(tonumber(a), tonumber(b), tonumber(c)) or t
+				args[n] = a and Vector3.new(tonumber(a), tonumber(b), tonumber(c)) or t
 			else
-				local p = ui.FindPlayer(t)
-				args[#args + 1] = p or t
+				args[n] = ui.FindPlayer(t) or t
 			end
 		end
 		for i = 1, #text do
@@ -5415,14 +5421,14 @@ function ui.EX.Build()
 			if instr then
 				buf[#buf + 1] = c
 				if c == instr then instr = nil end
-			elseif c == '"' or c == "'" then instr = c; buf[#buf + 1] = '"'
+			elseif c == '"' or c == "'" then instr = c; buf[#buf + 1] = c
 			elseif c == "(" then depth += 1; buf[#buf + 1] = c
 			elseif c == ")" then depth -= 1; buf[#buf + 1] = c
 			elseif c == "," and depth == 0 then flush()
 			else buf[#buf + 1] = c end
 		end
 		flush()
-		return args
+		return args, n
 	end
 
 	local valueLabels = {}
@@ -5502,14 +5508,14 @@ function ui.EX.Build()
 			btn.MouseEnter:Connect(function() btn.BackgroundColor3 = C_ROWHOV end)
 			btn.MouseLeave:Connect(function() btn.BackgroundColor3 = C_ROW end)
 			btn.MouseButton1Click:Connect(function()
-				local args = parseArgs(argBox.Text)
+				local args, n = parseArgs(argBox.Text)
 				local ok, result = pcall(function()
 					if isBindable then
-						if invokable then return remote:Invoke(table.unpack(args, 1, args.n or #args)) end
-						remote:Fire(table.unpack(args, 1, args.n or #args))
+						if invokable then return remote:Invoke(table.unpack(args, 1, n)) end
+						remote:Fire(table.unpack(args, 1, n))
 					else
-						if invokable then return remote:InvokeServer(table.unpack(args, 1, args.n or #args)) end
-						remote:FireServer(table.unpack(args, 1, args.n or #args))
+						if invokable then return remote:InvokeServer(table.unpack(args, 1, n)) end
+						remote:FireServer(table.unpack(args, 1, n))
 					end
 				end)
 				if not ok then say("Failed: " .. tostring(result), false)
@@ -6574,33 +6580,34 @@ function ui.PL.FlingTo(p)
 	if not tr or not r then ui.Notify("They have no character right now", false) return end
 	PL.flinging = true
 	local home = r.CFrame
-	local launched = false
-	local conn
-	conn = Conn(RunService.Heartbeat, function()
-		if launched then return end
+	local t0 = os.clock()
+	local DUR = 0.4
+	local hbConn, rsConn, stConn
+	-- same trick as the passive Fling module: step onto them every frame so the solver keeps seeing an
+	-- overlap even if they're moving, spike the velocity, then zero it again before it ever moves YOU or
+	-- gets drawn. that's what stops the caster (you) from being the one who goes flying.
+	hbConn = Conn(RunService.Heartbeat, function()
 		local t = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
 		local rr = Root()
-		if not t or not rr then return end
-		launched = true
-		-- step just onto them so the physics solver actually sees an overlap, then burst once;
-		-- no more teleporting every frame, which is what made this feel slow
+		if not t or not rr or os.clock() - t0 > DUR then return end
 		rr.CFrame = t.CFrame * CFrame.new(0, 0, 1.5)
-		ui.FlingBurst(rr, rr.Position - t.Position, 15000, 220)
-		task.delay(0.26, function()
-			if conn then conn:Disconnect() end
-			local rr2 = Root()
-			if rr2 and rr2.Parent then rr2.CFrame = home end
-			PL.flinging = false
-		end)
+		local dir = rr.Position - t.Position
+		if dir.Magnitude < 0.01 then dir = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5) end
+		rr.AssemblyLinearVelocity = dir.Unit * 15000 + Vector3.new(0, 9000, 0)
 	end)
-	task.delay(1, function()
-		if PL.flinging and not launched then
-			if conn then conn:Disconnect() end
-			local rr2 = Root()
-			if rr2 and rr2.Parent then rr2.CFrame = home end
-			PL.flinging = false
-			ui.Notify("Couldn't reach them to fling", false)
-		end
+	rsConn = Conn(RunService.RenderStepped, function()
+		local rr = Root()
+		if rr and os.clock() - t0 <= DUR then rr.AssemblyLinearVelocity = Vector3.zero end
+	end)
+	stConn = Conn(RunService.Stepped, function()
+		local rr = Root()
+		if rr and os.clock() - t0 <= DUR then rr.AssemblyLinearVelocity = Vector3.zero end
+	end)
+	task.delay(DUR + 0.1, function()
+		hbConn:Disconnect(); rsConn:Disconnect(); stConn:Disconnect()
+		local rr2 = Root()
+		if rr2 and rr2.Parent then rr2.AssemblyLinearVelocity = Vector3.zero; rr2.CFrame = home end
+		PL.flinging = false
 	end)
 end
 ui.CmdHooks.fling = function(words)
