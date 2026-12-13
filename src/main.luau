@@ -5002,7 +5002,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 ----------------------------------------------------------------------
 -- shared window pieces for Zenith Explorer, Remote Spy and Macros (same look as Player Lookup)
 ----------------------------------------------------------------------
-function ui.NewWindow(name, title, W, H, onClose)
+function ui.NewWindow(name, title, W, H, onClose, noDrag)
 	local vp = Camera.ViewportSize
 	if vp.X < 400 then vp = Vector2.new(1280, 720) end
 	W, H = math.min(W, vp.X - 20), math.min(H, vp.Y - 30)
@@ -5016,9 +5016,11 @@ function ui.NewWindow(name, title, W, H, onClose)
 	New("TextLabel", { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(0.6, 0, 1, 0), BackgroundTransparency = 1, Text = title, Font = FONT_B, TextSize = 16, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left }, bar)
 	local x = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(24, 24), BackgroundTransparency = 1, Text = "X", Font = FONT_B, TextSize = 14, TextColor3 = C_LIGHT }, bar)
 	x.MouseButton1Click:Connect(onClose)
-	bar.InputBegan:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then ui.BeginDrag(win, i) end
-	end)
+	if not noDrag then
+		bar.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then ui.BeginDrag(win, i) end
+		end)
+	end
 	local line = New("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0 }, bar)
 	ui.StyleLine(line, 0, bar)
 	return win, W, H
@@ -5105,10 +5107,7 @@ function ui.Ser(v, depth, seen)
 end
 
 ----------------------------------------------------------------------
--- Zenith Explorer: the game tree on the left, the selected thing's properties on the right
-----------------------------------------------------------------------
-----------------------------------------------------------------------
--- Zenith Explorer: docks to the right edge like Dex. Tree on top, properties below, remote firing included.
+-- Zenith Explorer: docks to the right edge like Dex. Tree fills most of the panel, properties below.
 ----------------------------------------------------------------------
 ui.EX = { expanded = {}, propCache = {} }
 function ui.EX.Destroy()
@@ -5130,26 +5129,21 @@ function ui.EX.Build()
 	local MARGIN = 10
 	local H = vp.Y - MARGIN * 2
 
-	-- the panel itself, stuck to the right edge, filling the screen top to bottom like Dex does
-	local win = New("Frame", { Name = "ZenithExplorer", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, MARGIN), Size = UDim2.fromOffset(DOCK_W, H), BackgroundColor3 = Color3.fromRGB(18, 18, 25), BorderSizePixel = 0, ClipsDescendants = true, ZIndex = 55 }, ui.Gui)
-	local wstroke = New("UIStroke", { Thickness = 1.5, Transparency = 0.35 }, win)
-	AddPainter(wstroke, function() wstroke.Color = Accent(0.2) end)
+	-- same window chrome as every other Zenith window, just docked to the right edge instead of centered,
+	-- and not draggable, so it actually stays stuck to the side
+	local win, W = ui.NewWindow("ZenithExplorer", "Zenith Explorer", DOCK_W, H, function()
+		if EX.mod then SetEnabled(EX.mod, false) else ui.EX.Destroy() end
+	end, true)
+	win.AnchorPoint = Vector2.new(1, 0)
+	win.Position = UDim2.new(1, 0, 0, MARGIN)
+	win.Size = UDim2.fromOffset(DOCK_W, H)
 	EX.win = win
-	local W = DOCK_W
+	H = win.Size.Y.Offset
 
 	local function updateReserve()
 		ui.RightReserve = win.Visible and DOCK_W + 8 or 0
 		pcall(ui.Layout, true)
 	end
-
-	-- header
-	local head = New("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = Color3.fromRGB(13, 13, 19), BorderSizePixel = 0 }, win)
-	New("TextLabel", { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -40, 1, 0), BackgroundTransparency = 1, Text = "Zenith Explorer", Font = FONT_B, TextSize = 14, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left }, head)
-	local x = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(22, 22), BackgroundTransparency = 1, Text = "X", Font = FONT_B, TextSize = 13, TextColor3 = C_LIGHT }, head)
-	x.MouseButton1Click:Connect(function()
-		if EX.mod then SetEnabled(EX.mod, false) else ui.EX.Destroy() end
-	end)
-	ui.StyleLine(New("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0 }, head), 0, head)
 
 	-- a slim tab on the screen edge, vertically centered, to collapse the panel without turning the module off
 	local tab = New("TextButton", { Name = "ZenithExplorerTab", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(18, 48), BackgroundColor3 = Color3.fromRGB(13, 13, 19), BorderSizePixel = 0, Text = ">", Font = FONT_B, TextSize = 13, TextColor3 = WHITE, ZIndex = 55 }, ui.Gui)
@@ -5164,33 +5158,38 @@ function ui.EX.Build()
 	end
 	tab.MouseButton1Click:Connect(function() setCollapsed(not collapsed) end)
 
-	local TREE_H = math.floor((H - 34) * 0.46)
+	local HEAD = 38
+	-- the tree gets most of the panel, like Dex; properties sit in a smaller strip underneath
+	local TREE_H = math.floor((H - HEAD) * 0.6)
 	local flat, dirty, search = {}, true, ""
 	local list, render, refreshProps, selectInst
 	local RH = 20
 
 	-- ---- search + tree ----
-	local box = ui.WBox(win, 10, 42, W - 76, 26, "Search by name or class")
-	ui.WBtn(win, "Go", W - 60, 42, 50, 26, function() search = box.Text; dirty = true end)
-	list = New("ScrollingFrame", { Position = UDim2.fromOffset(10, 74), Size = UDim2.fromOffset(W - 20, TREE_H), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), ElasticBehavior = Enum.ElasticBehavior.Never }, win)
+	local box = ui.WBox(win, 10, HEAD + 8, W - 76, 26, "Search by name or class")
+	ui.WBtn(win, "Go", W - 60, HEAD + 8, 50, 26, function() search = box.Text; dirty = true end)
+	list = New("ScrollingFrame", { Position = UDim2.fromOffset(10, HEAD + 40), Size = UDim2.fromOffset(W - 20, TREE_H), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), ElasticBehavior = Enum.ElasticBehavior.Never }, win)
 	New("UICorner", { CornerRadius = UDim.new(0, 6) }, list)
 
+	-- one letter, one color, in a fixed-width chip - small and consistent, the way Dex's class icons read at a glance
+	local BADGE = 16
 	local function badge(inst)
 		local function is(c) return inst:IsA(c) end
 		if inst.ClassName == "Workspace" then return "W", Color3.fromRGB(120, 200, 120) end
 		if is("Model") then return "M", Color3.fromRGB(170, 140, 255) end
-		if is("BasePart") then return "P", Color3.fromRGB(100, 170, 255) end
+		if is("MeshPart") or is("BasePart") then return "P", Color3.fromRGB(100, 170, 255) end
 		if is("Folder") then return "F", Color3.fromRGB(240, 200, 90) end
-		if is("LocalScript") then return "Ls", Color3.fromRGB(110, 220, 220) end
+		if is("LocalScript") then return "L", Color3.fromRGB(130, 220, 230) end
+		if is("ModuleScript") then return "M", Color3.fromRGB(150, 200, 255) end
 		if is("LuaSourceContainer") then return "S", Color3.fromRGB(110, 220, 220) end
-		if is("RemoteEvent") or inst.ClassName == "UnreliableRemoteEvent" then return "Re", Color3.fromRGB(255, 130, 130) end
-		if is("RemoteFunction") then return "Rf", Color3.fromRGB(255, 160, 130) end
+		if is("RemoteEvent") or inst.ClassName == "UnreliableRemoteEvent" then return "E", Color3.fromRGB(255, 130, 130) end
+		if is("RemoteFunction") then return "R", Color3.fromRGB(255, 160, 130) end
 		if is("BindableEvent") or is("BindableFunction") then return "B", Color3.fromRGB(255, 180, 150) end
 		if is("GuiObject") or is("LayerCollector") then return "U", Color3.fromRGB(255, 160, 100) end
 		if is("Humanoid") then return "H", Color3.fromRGB(255, 120, 190) end
 		if is("ValueBase") then return "V", Color3.fromRGB(190, 190, 120) end
 		if is("Sound") then return "A", Color3.fromRGB(150, 220, 150) end
-		if is("Light") then return "L", Color3.fromRGB(255, 230, 150) end
+		if is("Light") then return "G", Color3.fromRGB(255, 230, 150) end
 		if is("Constraint") or is("JointInstance") then return "J", Color3.fromRGB(180, 160, 255) end
 		if inst.Parent == game then return "*", Color3.fromRGB(180, 180, 200) end
 		return "o", C_DIM
@@ -5227,10 +5226,12 @@ function ui.EX.Build()
 	local pool = {}
 	local function makeRow(n)
 		local b = New("TextButton", { Size = UDim2.new(1, -4, 0, RH), BackgroundColor3 = C_ROWHOV, BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false, Text = "" }, list)
-		local arrow = New("TextLabel", { Size = UDim2.fromOffset(14, RH), BackgroundTransparency = 1, Font = FONT_B, TextSize = 11, TextColor3 = C_LIGHT }, b)
-		local bd = New("TextLabel", { Size = UDim2.fromOffset(20, RH), BackgroundTransparency = 1, Font = FONT_B, TextSize = 11 }, b)
+		local arrow = New("TextLabel", { Size = UDim2.fromOffset(12, RH), BackgroundTransparency = 1, Font = FONT, TextSize = 9, TextColor3 = C_DIM }, b)
+		local chip = New("Frame", { Size = UDim2.fromOffset(BADGE, BADGE - 2), BackgroundColor3 = C_ROW, BorderSizePixel = 0 }, b)
+		New("UICorner", { CornerRadius = UDim.new(0, 4) }, chip)
+		local bd = New("TextLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Font = FONT_B, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center }, chip)
 		local nm = New("TextLabel", { Size = UDim2.new(1, -60, 1, 0), BackgroundTransparency = 1, Font = FONT, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, b)
-		local row = { b = b, arrow = arrow, bd = bd, nm = nm }
+		local row = { b = b, arrow = arrow, chip = chip, bd = bd, nm = nm }
 		b.MouseButton1Click:Connect(function()
 			local node = row.node
 			if not node then return end
@@ -5264,12 +5265,13 @@ function ui.EX.Build()
 				row.b.Position = UDim2.fromOffset(0, (first + n - 2) * RH + 2)
 				local ax = 4 + node.depth * 12
 				row.arrow.Position = UDim2.fromOffset(ax, 0)
-				row.arrow.Text = node.has and (EX.expanded[inst] and "v" or ">") or ""
+				row.arrow.Text = node.has and (EX.expanded[inst] and "\226\150\188" or "\226\150\182") or ""
 				local ch, col = badge(inst)
-				row.bd.Position = UDim2.fromOffset(ax + 15, 0)
-				row.bd.Text, row.bd.TextColor3 = ch, col
-				row.nm.Position = UDim2.fromOffset(ax + 15 + #ch * 7 + 6, 0)
-				row.nm.Size = UDim2.new(1, -(ax + 21 + #ch * 7), 1, 0)
+				row.chip.Position = UDim2.fromOffset(ax + 13, 1)
+				row.bd.Text, row.bd.TextColor3 = ch, WHITE
+				row.chip.BackgroundColor3 = col:Lerp(Color3.new(0, 0, 0), 0.35)
+				row.nm.Position = UDim2.fromOffset(ax + 13 + BADGE + 6, 0)
+				row.nm.Size = UDim2.new(1, -(ax + 19 + BADGE), 1, 0)
 				local okN, name = pcall(function() return inst.Name end)
 				row.nm.Text = okN and name or "?"
 				row.b.BackgroundTransparency = (EX.sel == inst) and 0.2 or 1
@@ -5299,33 +5301,41 @@ function ui.EX.Build()
 	table.insert(EX.conns, game.DescendantRemoving:Connect(markDirty))
 
 	-- ---- properties (and remote firing) ----
-	local PY = 74 + TREE_H + 8
+	local PY = HEAD + 48 + TREE_H
 	local PH = H - PY - 8
-	local selName = ui.WLabel(win, "Nothing selected", 10, PY, W - 20, 20, 15, WHITE, FONT_B)
-	local selInfo = ui.WLabel(win, "Pick something in the tree", 10, PY + 20, W - 20, 14, 11, C_DIM)
-	local status = ui.WLabel(win, "", 10, PY + 34, W - 20, 14, 11, C_DIM)
-	local function say(t, good) status.Text = t; status.TextColor3 = good == false and Color3.fromRGB(255, 105, 105) or C_DIM end
+	local selName = ui.WLabel(win, "Nothing selected", 10, PY, W - 20, 18, 14, WHITE, FONT_B)
+	local selInfo = ui.WLabel(win, "Pick something in the tree", 10, PY + 18, W - 20, 13, 11, C_DIM)
 
-	-- actions row: 2x2 so it fits the narrower panel
-	local AW = math.floor((W - 24) / 2)
-	local function act(label, i, j, cb) ui.WBtn(win, label, 10 + (i - 1) * (AW + 4), PY + 50 + (j - 1) * 24, AW, 21, cb) end
+	-- a slim strip of small actions, the way Dex's own toolbar reads, instead of a tall button grid
+	local ACTY = PY + 32
+	local function tinyBtn(label, i, cb)
+		local aw = math.floor((W - 20 - 3 * 4) / 4)
+		local b = New("TextButton", { Position = UDim2.fromOffset(10 + (i - 1) * (aw + 4), ACTY), Size = UDim2.fromOffset(aw, 20), BackgroundColor3 = C_ROW, BorderSizePixel = 0, AutoButtonColor = false, Text = label, Font = FONT, TextSize = 11, TextColor3 = WHITE }, win)
+		New("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+		b.MouseEnter:Connect(function() b.BackgroundColor3 = C_ROWHOV end)
+		b.MouseLeave:Connect(function() b.BackgroundColor3 = C_ROW end)
+		b.MouseButton1Click:Connect(cb)
+		return b
+	end
+	local status = ui.WLabel(win, "", 10, ACTY + 24, W - 20, 14, 11, C_DIM)
+	local function say(t, good) status.Text = t; status.TextColor3 = good == false and Color3.fromRGB(255, 105, 105) or C_DIM end
 	local function need() if EX.sel then return EX.sel end say("Pick something first", false) end
-	act("Copy Path", 1, 1, function()
+	tinyBtn("Copy Path", 1, function()
 		local s = need(); if not s then return end
 		if setclipboard then setclipboard(ui.PathOf(s)); say("Copied the path", true) else say("This executor has no setclipboard", false) end
 	end)
-	act("Clone", 2, 1, function()
+	tinyBtn("Clone", 2, function()
 		local s = need(); if not s then return end
 		local ok, c = pcall(function() local c = s:Clone(); c.Parent = s.Parent; return c end)
 		say(ok and c and "Cloned" or "Could not clone that", ok and c ~= nil); dirty = true
 	end)
-	act("Delete", 1, 2, function()
+	tinyBtn("Delete", 3, function()
 		local s = need(); if not s then return end
 		local ok = pcall(function() s:Destroy() end)
 		if ok then EX.sel = nil; refreshProps() end
 		say(ok and "Deleted" or "Could not delete that", ok); dirty = true
 	end)
-	act("Teleport To", 2, 2, function()
+	tinyBtn("Teleport", 4, function()
 		local s = need(); if not s then return end
 		local r = Root()
 		local okT = pcall(function()
@@ -5336,8 +5346,8 @@ function ui.EX.Build()
 		say(okT and "Teleported" or "That has no position to go to", okT)
 	end)
 
-	local PROPY = PY + 100
-	local props = New("ScrollingFrame", { Position = UDim2.fromOffset(10, PROPY), Size = UDim2.fromOffset(W - 20, math.max(40, PH - 100)), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, win)
+	local PROPY = ACTY + 48
+	local props = New("ScrollingFrame", { Position = UDim2.fromOffset(10, PROPY), Size = UDim2.fromOffset(W - 20, math.max(40, PY + PH - PROPY)), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, win)
 	New("UICorner", { CornerRadius = UDim.new(0, 6) }, props)
 	New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, props)
 
@@ -5390,7 +5400,7 @@ function ui.EX.Build()
 		return out
 	end
 
-	-- turns "1, 2, true, hi there, nil" into real Lua values for firing a remote
+	-- turns "1, 2, true, hi there, nil" into real Lua values for firing a remote.
 	-- returns args, n: n is the real argument count, since a "nil" argument leaves a hole a plain #args can't see
 	local function parseArgs(text)
 		if text:match("^%s*$") then return {}, 0 end
@@ -6590,7 +6600,9 @@ function ui.PL.FlingTo(p)
 		local t = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
 		local rr = Root()
 		if not t or not rr or os.clock() - t0 > DUR then return end
-		rr.CFrame = t.CFrame * CFrame.new(0, 0, 1.5)
+		-- snap straight onto them, not behind them - Roblox's local forward is -Z, so any +Z offset
+		-- lands you behind their back and clean outside their hitbox, which is why nothing happened before
+		rr.CFrame = CFrame.new(t.Position, t.Position + t.CFrame.LookVector)
 		local dir = rr.Position - t.Position
 		if dir.Magnitude < 0.01 then dir = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5) end
 		rr.AssemblyLinearVelocity = dir.Unit * 15000 + Vector3.new(0, 9000, 0)
