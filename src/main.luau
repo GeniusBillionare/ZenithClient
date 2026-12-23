@@ -25,7 +25,15 @@ local Mouse  = LP:GetMouse()
 local PG     = LP:WaitForChild("PlayerGui")
 
 do
-local oldGui = PG:FindFirstChild("ZenithClient"); if oldGui then oldGui:Destroy() end
+-- the gui can now live in PlayerGui, gethui(), or CoreGui depending on what the executor offers,
+-- so a re-run of the script has to check all three or it'll leave the old one running alongside the new one
+local hosts = { PG }
+do local ok, h = pcall(function() return gethui and gethui() end); if ok and h then hosts[#hosts + 1] = h end end
+do local ok, h = pcall(function() return game:GetService("CoreGui") end); if ok and h then hosts[#hosts + 1] = h end end
+for _, host in ipairs(hosts) do
+	local ok, oldGui = pcall(function() return host:FindFirstChild("ZenithClient") end)
+	if ok and oldGui then pcall(function() oldGui:Destroy() end) end
+end
 end
 do
 local oldBlur = Lighting:FindFirstChild("ZenithBlur"); if oldBlur then oldBlur:Destroy() end
@@ -553,16 +561,33 @@ Module{ Name = "Speed", Category = "Movement", Desc = "Run faster than normal. P
 		Slider("Speed", 16, 250, 1, 40, "Target speed in studs per second. Roblox's default is 16."),
 	},
 	OnEnable = function(m) local h = Hum(); m._orig = h and h.WalkSpeed or 16 end,
-	OnDisable = function(m) local h = Hum(); if h then h.WalkSpeed = ui.Def.WalkSpeed or m._orig or 16 end end,
+	OnDisable = function(m)
+		local h = Hum()
+		if h then
+			h.WalkSpeed = ui.Def.WalkSpeed or m._orig or 16
+			-- CFrame/Velocity mode drives the character by hand, which can leave the humanoid's own
+			-- locomotion state out of sync with where it thinks it is; nudge it so movement doesn't
+			-- need a full character reset to start responding again
+			if m._manual then pcall(function() h:ChangeState(Enum.HumanoidStateType.GettingUp) end) end
+		end
+		m._manual = nil
+	end,
 	OnTick = function(m, dt)
 		local h, r = Hum(), Root(); if not h or not r then return end
 		local mode, sp = m.Values.Mode, m.Values.Speed
-		if mode == "WalkSpeed" then h.WalkSpeed = sp; return end
-		h.WalkSpeed = m._orig
+		if mode == "WalkSpeed" then
+			if m._manual then m._manual = nil end
+			h.WalkSpeed = sp; return
+		end
+		-- let our own code drive 100% of the movement here - if WalkSpeed stayed nonzero, the humanoid's
+		-- own locomotion would ALSO be trying to move the root part at the same time, and the two fighting
+		-- over the root part's position every frame is what was desyncing movement until a character reset
+		m._manual = true
+		h.WalkSpeed = 0
 		local md = h.MoveDirection
 		if md.Magnitude > 0 then
 			if mode == "CFrame" then
-				r.CFrame = r.CFrame + md * math.max(sp - h.WalkSpeed, 0) * dt
+				r.CFrame = r.CFrame + md * sp * dt
 			else
 				local v = r.AssemblyLinearVelocity
 				r.AssemblyLinearVelocity = Vector3.new(md.X * sp, v.Y, md.Z * sp)
@@ -3242,11 +3267,109 @@ function ui.RunCommand(text, m)
 	return true
 end
 
-Module{ Name = "ChatCommands", Category = "Utility", Desc = "Control the client from chat. Type ;fly to turn Fly on and ;unfly to turn it off. Every module works this way, plus extras like ;goto, ;view, ;ws, ;set and ;cmds. Start a message with /e to keep the command out of chat (/e ;fly).",
+-- a prefix symbol doubles as a keybind for the command bar below: whichever physical key types
+-- that symbol (ignoring shift, since there's no separate KeyCode for a shifted character) opens it
+local AdminBarKey = {
+	[";"] = Enum.KeyCode.Semicolon, ["!"] = Enum.KeyCode.One, ["."] = Enum.KeyCode.Period,
+	[":"] = Enum.KeyCode.Semicolon, ["-"] = Enum.KeyCode.Minus, ["$"] = Enum.KeyCode.Four,
+	["?"] = Enum.KeyCode.Slash, [","] = Enum.KeyCode.Comma, ["'"] = Enum.KeyCode.Quote,
+}
+Module{ Name = "AdminCommands", Category = "Utility", Desc = "Control the client without typing in chat. Hit the prefix key (whatever Prefix is set to) and a thin command bar drops into the middle of the screen - type a command and press Enter. Fly turns Fly on, unfly turns it off, every module works this way, plus extras like goto, view, ws, set and cmds. Commands typed into real chat still work too, and /e keeps those out of chat (/e ;fly).",
 	Settings = {
-		Mode("Prefix", { ";", "!", ".", ":", "-", "$", "?", ",", "'" }, ";", "What a command starts with. Click to cycle. Any other symbol works through the prefix command, like ;prefix #."),
+		Mode("Prefix", { ";", "!", ".", ":", "-", "$", "?", ",", "'" }, ";", "What a command starts with, and which key pops open the command bar. Click to choose."),
 	},
 	OnEnable = function(m)
+		local function pf()
+			local p = m.Values.Prefix
+			if type(p) ~= "string" or p == "" then p = ";" end
+			return p
+		end
+
+		-- a thin, Kohl's-Admin-style command line across the middle of the screen, instead of
+		-- needing to open the real chat to type a command
+		local bar = New("Frame", { Name = "AdminBar", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, -120, 0, 38), BackgroundColor3 = Color3.fromRGB(13, 13, 19), BorderSizePixel = 0, Visible = false, ZIndex = 120 }, ui.Gui)
+		m._bar = bar
+		New("UICorner", { CornerRadius = UDim.new(0, 8) }, bar)
+		local barStroke = New("UIStroke", { Thickness = 1.5, Transparency = 0.25 }, bar)
+		AddPainter(barStroke, function() barStroke.Color = Accent(0.15) end, m)
+		local pfLabel = New("TextLabel", { Position = UDim2.fromOffset(14, 0), Size = UDim2.fromOffset(20, 38), BackgroundTransparency = 1, Font = FONT_B, TextSize = 20, Text = "" }, bar)
+		AddPainter(pfLabel, function() pfLabel.TextColor3 = Accent() end, m)
+		local box = New("TextBox", { Position = UDim2.fromOffset(38, 0), Size = UDim2.new(1, -50, 1, 0), BackgroundTransparency = 1, ClearTextOnFocus = false, Font = FONT, TextSize = 18, TextColor3 = WHITE, PlaceholderText = "command...", PlaceholderColor3 = C_DIM, Text = "", TextXAlignment = Enum.TextXAlignment.Left }, bar)
+
+		-- suggestions only - these just show what matches, clicking one fills it in, but nothing
+		-- here is ever inserted by typing or by pressing Tab/Enter on its own
+		local suggList = New("Frame", { Name = "Suggestions", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 1, 6), Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = Color3.fromRGB(13, 13, 19), BorderSizePixel = 0, Visible = false, ZIndex = 119 }, bar)
+		New("UICorner", { CornerRadius = UDim.new(0, 8) }, suggList)
+		do local s = New("UIStroke", { Thickness = 1.5, Transparency = 0.3 }, suggList); Reg(s, "Color") end
+		New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, suggList)
+		New("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4) }, suggList)
+
+		local SUGG_N = 6
+		local function addSuggRow(order, text)
+			local row = New("TextButton", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false, Text = "", LayoutOrder = order }, suggList)
+			New("TextLabel", { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -20, 1, 0), BackgroundTransparency = 1, Font = FONT, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, Text = text }, row)
+			row.MouseEnter:Connect(function() row.BackgroundTransparency = 0.85; row.BackgroundColor3 = C_ROWHOV end)
+			row.MouseLeave:Connect(function() row.BackgroundTransparency = 1 end)
+			row.MouseButton1Click:Connect(function()
+				box.Text = text .. " "
+				box.CursorPosition = #box.Text + 1
+				box:CaptureFocus()
+			end)
+		end
+		local function refreshSuggestions()
+			for _, c in ipairs(suggList:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+			local first = box.Text:match("^(%S*)") or ""
+			local q = CmdKey(first)
+			if q == "" or box.Text:find("%s") then suggList.Visible = false return end
+			local n, seen = 0, {}
+			for _, mm in ipairs(Modules) do
+				if n >= SUGG_N then break end
+				local k = CmdKey(mm.Name)
+				if k:sub(1, #q) == q and not seen[k] then
+					seen[k] = true; n += 1; addSuggRow(n, mm.Name)
+				end
+			end
+			if n < SUGG_N then
+				local csen = {}
+				for key, c in pairs(ui.Cmds) do
+					if n >= SUGG_N then break end
+					if not csen[c] and key:sub(1, #q) == q then
+						csen[c] = true; n += 1; addSuggRow(n, c.usage)
+					end
+				end
+			end
+			suggList.Visible = n > 0
+		end
+		box:GetPropertyChangedSignal("Text"):Connect(refreshSuggestions)
+
+		local function closeBar()
+			bar.Visible = false
+			suggList.Visible = false
+			if box:IsFocused() then box:ReleaseFocus() end
+		end
+		local function openBar()
+			if bar.Visible then return end
+			pfLabel.Text = pf()
+			box.Text = ""
+			bar.Visible = true
+			task.defer(function() if bar.Visible then box:CaptureFocus() end end)
+		end
+		box.FocusLost:Connect(function(enterPressed)
+			local text = box.Text
+			closeBar()
+			if enterPressed and text:gsub("%s+", "") ~= "" then ui.RunCommand(pf() .. text, m) end
+		end)
+		Hook(m, UIS.InputBegan, function(input, gp)
+			if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+			if bar.Visible then
+				if input.KeyCode == Enum.KeyCode.Escape then closeBar() end
+				return
+			end
+			if gp or Typing() then return end
+			if input.KeyCode == AdminBarKey[pf()] then openBar() end
+		end)
+
+		-- real chat still works exactly as before, for anyone who prefers typing there (or is on mobile)
 		local lastText, lastAt = "", 0
 		local function handle(text)
 			text = tostring(text or "")
@@ -3279,7 +3402,10 @@ Module{ Name = "ChatCommands", Category = "Utility", Desc = "Control the client 
 				end
 			end
 		end)
-		Say("Chat commands on. Type " .. (m.Values.Prefix ~= "" and m.Values.Prefix or ";") .. "cmds", true)
+		Say("Admin commands on. Press " .. pf() .. " for the command bar, or type " .. pf() .. "cmds in chat", true)
+	end,
+	OnDisable = function(m)
+		if m._bar then m._bar:Destroy(); m._bar = nil end
 	end,
 }
 
@@ -5777,10 +5903,10 @@ function ui.MC.Describe(s)
 	end
 	return tostring(s.t)
 end
--- runs a command exactly as if it was typed in chat, whether or not the ChatCommands module is on
+-- runs a command exactly as if it was typed in the admin command bar, whether or not AdminCommands is on
 function ui.MC.Cmd(text)
-	local cm = ui.FindModule("chatcommands")
-	if not cm then return ui.Notify("Chat commands are not available", false) end
+	local cm = ui.FindModule("admincommands")
+	if not cm then return ui.Notify("Admin commands are not available", false) end
 	local pf = cm.Values.Prefix
 	if type(pf) ~= "string" or pf == "" then pf = ";" end
 	ui.RunCommand(pf .. text:gsub("^%s*[;!%.:%-%$%?,']", ""), cm)
@@ -8087,8 +8213,39 @@ end)
 ----------------------------------------------------------------------
 -- gui root
 ----------------------------------------------------------------------
-local Gui = New("ScreenGui", { Name = "ZenithClient", Enabled = false, ResetOnSpawn = false, IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 2147483647 }, PG)
+-- some games clear out anything they don't recognize in PlayerGui, or run their own UI so high up
+-- it buries ours; gethui()/CoreGui are hidden from and outrank the game's own scripts, so prefer
+-- those when the executor has them. Every attempt is pcall'd end to end (including the Parent
+-- assignment itself) so a blocked CoreGui/gethui never takes the whole client down with it - it
+-- just falls through to the next option, ending at PlayerGui, which always works.
+local function TryHost(getHost, props)
+	local ok, inst = pcall(function()
+		local host = getHost()
+		if not host then return nil end
+		local g = Instance.new("ScreenGui")
+		for k, v in pairs(props) do g[k] = v end
+		g.Parent = host
+		return g
+	end)
+	return ok and inst or nil
+end
+local GUI_PROPS = { Name = "ZenithClient", Enabled = false, ResetOnSpawn = false, IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 2147483647 }
+local Gui = TryHost(function() return gethui and gethui() end, GUI_PROPS)
+	or TryHost(function() return game:GetService("CoreGui") end, GUI_PROPS)
+	or New("ScreenGui", GUI_PROPS, PG)
 ui.Gui = Gui
+pcall(function()
+	if syn and syn.protect_gui then syn.protect_gui(Gui)
+	elseif type(protectgui) == "function" then protectgui(Gui) end
+end)
+-- if a game script unparents (rather than destroys) our gui during one of those cleanup sweeps,
+-- put it right back instead of leaving the whole client invisible until a rejoin
+Conn(RunService.Heartbeat, function()
+	if Gui.Parent == nil then
+		local ok = pcall(function() Gui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+		if not ok or Gui.Parent == nil then pcall(function() Gui.Parent = PG end) end
+	end
+end)
 
 -- Two coordinate spaces are in play. "Raw" space is the real screen: UserInputService's mouse,
 -- Camera:WorldToViewportPoint / ViewportPointToRay, and where a Position offset actually draws.
@@ -8376,7 +8533,7 @@ function ui.Layout(force)
 	local wmh = G:FindFirstChild("WatermarkHolder")
 	if wmh then wmh.Position = UDim2.new(1, -6 - RR, 0, 6) end
 	local wm = wmh and wmh:FindFirstChild("Watermark")
-	if wm and wm.Visible then stack["Top Right"] = 6 + wm.AbsoluteSize.Y end
+	if wm and wm.Visible and wm.AbsoluteSize.Y > 0 then stack["Top Right"] = 6 + wm.AbsoluteSize.Y + 6 end
 	local tg = G:FindFirstChild("ZenithTabGui")
 	if tg and tg.Visible then stack["Top Left"] = tg.Position.Y.Offset + tg.AbsoluteSize.Y + 4 end
 	local inf = G:FindFirstChild("Info")
@@ -8843,6 +9000,47 @@ for _, o in ipairs({ Picker, WheelHit, BarHit, pkClose }) do ui.AddHover(o, pick
 end
 
 ----------------------------------------------------------------------
+-- mode dropdown (one shared popup list, so picking an option always picks exactly that option
+-- instead of only being able to step to the next or previous one)
+----------------------------------------------------------------------
+local MM_ROWH, MM_W = 26, 160
+local ModeMenu = New("Frame", { Name = "ModeMenu", Size = UDim2.fromOffset(MM_W, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C_HEAD, BorderSizePixel = 0, Visible = false, Active = true, ZIndex = 250 }, Menu)
+New("UICorner", { CornerRadius = UDim.new(0, 6) }, ModeMenu)
+do local s = New("UIStroke", { Thickness = 1.5 }, ModeMenu); Reg(s, "Color") end
+New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, ModeMenu)
+New("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4) }, ModeMenu)
+local Mk = { m = nil, s = nil }
+local function closeModeMenu() ModeMenu.Visible = false; Mk.m, Mk.s = nil, nil end
+local mmCatcher = New("TextButton", { Name = "ModeMenuCatcher", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Visible = false, ZIndex = 249 }, Menu)
+mmCatcher.MouseButton1Click:Connect(closeModeMenu)
+local function openModeMenu(m, s, row, opts)
+	if ModeMenu.Visible and Mk.m == m and Mk.s == s then closeModeMenu() return end
+	Mk.m, Mk.s = m, s
+	for _, c in ipairs(ModeMenu:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+	for i, opt in ipairs(opts) do
+		local b = New("TextButton", { Size = UDim2.new(1, 0, 0, MM_ROWH), BackgroundColor3 = C_ROW, BackgroundTransparency = (opt == m.Values[s.Name]) and 0 or 1, BorderSizePixel = 0, AutoButtonColor = false, Text = tostring(opt), Font = FONT, TextSize = 13, TextColor3 = (opt == m.Values[s.Name]) and WHITE or C_LIGHT, LayoutOrder = i }, ModeMenu)
+		b.MouseEnter:Connect(function() if opt ~= m.Values[s.Name] then b.BackgroundTransparency = 0.3 end end)
+		b.MouseLeave:Connect(function() if opt ~= m.Values[s.Name] then b.BackgroundTransparency = 1 end end)
+		b.MouseButton1Click:Connect(function()
+			m.Values[s.Name] = opt
+			closeModeMenu()
+			changed(m, s.Name)
+		end)
+	end
+	local rp, rs = row.AbsolutePosition, row.AbsoluteSize
+	local vp = Camera.ViewportSize
+	local org = Menu.AbsolutePosition
+	local h = #opts * MM_ROWH + 8
+	local x = math.clamp(rp.X - org.X + rs.X - MM_W, 4, math.max(vp.X - MM_W - 4, 4))
+	local y = rp.Y - org.Y + rs.Y
+	if y + h > vp.Y - org.Y then y = rp.Y - org.Y - h end
+	ModeMenu.Position = UDim2.fromOffset(x, math.max(y, 4))
+	ModeMenu.Visible = true
+	mmCatcher.Visible = true
+end
+ModeMenu:GetPropertyChangedSignal("Visible"):Connect(function() mmCatcher.Visible = ModeMenu.Visible end)
+
+----------------------------------------------------------------------
 -- setting rows
 ----------------------------------------------------------------------
 local function SettingButton(parent, order)
@@ -8959,15 +9157,9 @@ local function ModeRow(m, s, parent, order)
 	local function refresh() valL.Text = tostring(m.Values[s.Name]) end
 	refresh()
 	AddPainter(valL, refresh)
-	local function step(dir)
-		local o = opts()
-		local idx = table.find(o, m.Values[s.Name]) or 0
-		idx = ((idx - 1 + dir) % #o) + 1
-		m.Values[s.Name] = o[idx]
-		refresh(); changed(m, s.Name)
-	end
-	row.MouseButton1Click:Connect(function() step(1) end)
-	row.MouseButton2Click:Connect(function() step(-1) end)
+	-- opens the full list so you can jump straight to the option you want, instead of only being
+	-- able to step to the next or previous one and overshoot where you meant to land
+	row.MouseButton1Click:Connect(function() openModeMenu(m, s, row, opts()) end)
 	return row
 end
 
