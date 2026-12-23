@@ -8530,6 +8530,11 @@ function ui.Layout(force)
 	ui._lt = now
 	local G = ui.Gui
 	local stack = {}
+	-- RR has to exist before place() is defined - place() closes over it as an upvalue, and a local
+	-- declared AFTER a function body is written is invisible to that function; it was reading a
+	-- never-set global instead, so any non-Left corner hit a nil-arithmetic error here, got silently
+	-- swallowed by the pcall this runs under, and left AnchorPoint changed with Position never touched
+	local RR = ui.RightReserve or 0
 	local function cur(c) return stack[c] or (c:find("Bottom") and 8 or 6) end
 	local function place(f, c, mx)
 		local left, bottom = c:find("Left") ~= nil, c:find("Bottom") ~= nil
@@ -8538,7 +8543,6 @@ function ui.Layout(force)
 		f.Position = UDim2.new(left and 0 or 1, left and mx or -(mx + RR), bottom and 1 or 0, bottom and -y or y)
 		return y
 	end
-	local RR = ui.RightReserve or 0
 	local wmh = G:FindFirstChild("WatermarkHolder")
 	if wmh then wmh.Position = UDim2.new(1, -6 - RR, 0, 6) end
 	local wm = wmh and wmh:FindFirstChild("Watermark")
@@ -9009,47 +9013,6 @@ for _, o in ipairs({ Picker, WheelHit, BarHit, pkClose }) do ui.AddHover(o, pick
 end
 
 ----------------------------------------------------------------------
--- mode dropdown (one shared popup list, so picking an option always picks exactly that option
--- instead of only being able to step to the next or previous one)
-----------------------------------------------------------------------
-local MM_ROWH, MM_W = 26, 160
-local ModeMenu = New("Frame", { Name = "ModeMenu", Size = UDim2.fromOffset(MM_W, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C_HEAD, BorderSizePixel = 0, Visible = false, Active = true, ZIndex = 250 }, Menu)
-New("UICorner", { CornerRadius = UDim.new(0, 6) }, ModeMenu)
-do local s = New("UIStroke", { Thickness = 1.5 }, ModeMenu); Reg(s, "Color") end
-New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, ModeMenu)
-New("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4) }, ModeMenu)
-local Mk = { m = nil, s = nil }
-local function closeModeMenu() ModeMenu.Visible = false; Mk.m, Mk.s = nil, nil end
-local mmCatcher = New("TextButton", { Name = "ModeMenuCatcher", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Visible = false, ZIndex = 249 }, Menu)
-mmCatcher.MouseButton1Click:Connect(closeModeMenu)
-local function openModeMenu(m, s, row, opts)
-	if ModeMenu.Visible and Mk.m == m and Mk.s == s then closeModeMenu() return end
-	Mk.m, Mk.s = m, s
-	for _, c in ipairs(ModeMenu:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
-	for i, opt in ipairs(opts) do
-		local b = New("TextButton", { Size = UDim2.new(1, 0, 0, MM_ROWH), BackgroundColor3 = C_ROW, BackgroundTransparency = (opt == m.Values[s.Name]) and 0 or 1, BorderSizePixel = 0, AutoButtonColor = false, Text = tostring(opt), Font = FONT, TextSize = 13, TextColor3 = (opt == m.Values[s.Name]) and WHITE or C_LIGHT, LayoutOrder = i }, ModeMenu)
-		b.MouseEnter:Connect(function() if opt ~= m.Values[s.Name] then b.BackgroundTransparency = 0.3 end end)
-		b.MouseLeave:Connect(function() if opt ~= m.Values[s.Name] then b.BackgroundTransparency = 1 end end)
-		b.MouseButton1Click:Connect(function()
-			m.Values[s.Name] = opt
-			closeModeMenu()
-			changed(m, s.Name)
-		end)
-	end
-	local rp, rs = row.AbsolutePosition, row.AbsoluteSize
-	local vp = Camera.ViewportSize
-	local org = Menu.AbsolutePosition
-	local h = #opts * MM_ROWH + 8
-	local x = math.clamp(rp.X - org.X + rs.X - MM_W, 4, math.max(vp.X - MM_W - 4, 4))
-	local y = rp.Y - org.Y + rs.Y
-	if y + h > vp.Y - org.Y then y = rp.Y - org.Y - h end
-	ModeMenu.Position = UDim2.fromOffset(x, math.max(y, 4))
-	ModeMenu.Visible = true
-	mmCatcher.Visible = true
-end
-ModeMenu:GetPropertyChangedSignal("Visible"):Connect(function() mmCatcher.Visible = ModeMenu.Visible end)
-
-----------------------------------------------------------------------
 -- setting rows
 ----------------------------------------------------------------------
 local function SettingButton(parent, order)
@@ -9166,9 +9129,15 @@ local function ModeRow(m, s, parent, order)
 	local function refresh() valL.Text = tostring(m.Values[s.Name]) end
 	refresh()
 	AddPainter(valL, refresh)
-	-- opens the full list so you can jump straight to the option you want, instead of only being
-	-- able to step to the next or previous one and overshoot where you meant to land
-	row.MouseButton1Click:Connect(function() openModeMenu(m, s, row, opts()) end)
+	local function step(dir)
+		local o = opts()
+		local idx = table.find(o, m.Values[s.Name]) or 0
+		idx = ((idx - 1 + dir) % #o) + 1
+		m.Values[s.Name] = o[idx]
+		refresh(); changed(m, s.Name)
+	end
+	row.MouseButton1Click:Connect(function() step(1) end)
+	row.MouseButton2Click:Connect(function() step(-1) end)
 	return row
 end
 
