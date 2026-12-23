@@ -3292,9 +3292,9 @@ Module{ Name = "AdminCommands", Category = "Utility", Desc = "Control the client
 		New("UICorner", { CornerRadius = UDim.new(0, 8) }, bar)
 		local barStroke = New("UIStroke", { Thickness = 1.5, Transparency = 0.25 }, bar)
 		AddPainter(barStroke, function() barStroke.Color = Accent(0.15) end, m)
-		local pfLabel = New("TextLabel", { Position = UDim2.fromOffset(14, 0), Size = UDim2.fromOffset(20, 38), BackgroundTransparency = 1, Font = FONT_B, TextSize = 20, Text = "" }, bar)
-		AddPainter(pfLabel, function() pfLabel.TextColor3 = Accent() end, m)
-		local box = New("TextBox", { Position = UDim2.fromOffset(38, 0), Size = UDim2.new(1, -50, 1, 0), BackgroundTransparency = 1, ClearTextOnFocus = false, Font = FONT, TextSize = 18, TextColor3 = WHITE, PlaceholderText = "command...", PlaceholderColor3 = C_DIM, Text = "", TextXAlignment = Enum.TextXAlignment.Left }, bar)
+		-- the prefix lives in the textbox itself (typed in automatically when the bar opens), not as
+		-- a separate label next to it - no reason to show it twice
+		local box = New("TextBox", { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -26, 1, 0), BackgroundTransparency = 1, ClearTextOnFocus = false, Font = FONT, TextSize = 18, TextColor3 = WHITE, PlaceholderText = "command...", PlaceholderColor3 = C_DIM, Text = "", TextXAlignment = Enum.TextXAlignment.Left }, bar)
 
 		-- suggestions only - these just show what matches, clicking one fills it in, but nothing
 		-- here is ever inserted by typing or by pressing Tab/Enter on its own
@@ -3311,7 +3311,7 @@ Module{ Name = "AdminCommands", Category = "Utility", Desc = "Control the client
 			row.MouseEnter:Connect(function() row.BackgroundTransparency = 0.85; row.BackgroundColor3 = C_ROWHOV end)
 			row.MouseLeave:Connect(function() row.BackgroundTransparency = 1 end)
 			row.MouseButton1Click:Connect(function()
-				box.Text = text .. " "
+				box.Text = pf() .. text .. " "
 				box.CursorPosition = #box.Text + 1
 				box:CaptureFocus()
 			end)
@@ -3349,15 +3349,20 @@ Module{ Name = "AdminCommands", Category = "Utility", Desc = "Control the client
 		end
 		local function openBar()
 			if bar.Visible then return end
-			pfLabel.Text = pf()
-			box.Text = ""
+			box.Text = pf()
 			bar.Visible = true
-			task.defer(function() if bar.Visible then box:CaptureFocus() end end)
+			task.defer(function()
+				if not bar.Visible then return end
+				box:CaptureFocus()
+				box.CursorPosition = #box.Text + 1
+			end)
 		end
 		box.FocusLost:Connect(function(enterPressed)
 			local text = box.Text
 			closeBar()
-			if enterPressed and text:gsub("%s+", "") ~= "" then ui.RunCommand(pf() .. text, m) end
+			-- the prefix is already part of the text here (it's typed into the box, not added back on
+			-- top of it), so just run exactly what's shown and don't tack another one on
+			if enterPressed and text:gsub("%s+", "") ~= "" and text ~= pf() then ui.RunCommand(text, m) end
 		end)
 		Hook(m, UIS.InputBegan, function(input, gp)
 			if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
@@ -8111,6 +8116,10 @@ do
 		ui.ClampSliders() -- the High Slider Values toggle itself was just loaded, so settle the limits
 		for _, m in ipairs(Modules) do
 			if m.Name == "Theme" and m.OnChanged then Safe(m.OnChanged, m, "Color") end
+			-- this just set ArrayList.Values.Position straight from the config, but nothing actually
+			-- re-ran ApplyListPos for it, so the list kept rendering wherever it was built the first
+			-- time (Top Right) no matter what the saved position said - fire it the same way Theme does
+			if m.Name == "ArrayList" and m.OnChanged then Safe(m.OnChanged, m, "Position") end
 		end
 	end
 
