@@ -688,24 +688,59 @@ end
 
 local CAS = game:GetService("ContextActionService")
 do
-local function VFlyClear(m)
-	for _, k in ipairs({ "_lv", "_ao", "_att" }) do
-		if m[k] then m[k]:Destroy(); m[k] = nil end
+-- every separate physics assembly that makes up the vehicle (body, wheels, suspension), found by
+-- walking welds and constraints outwards from the seat. anchored things and characters are left out.
+local function VFlyParts(root)
+	local seen, queue, roots, got = { [root] = true }, { root }, { root }, { [root] = true }
+	local i = 1
+	while queue[i] and i <= 600 do
+		local ok, joints = pcall(function() return queue[i]:GetJoints() end)
+		for _, j in ipairs(ok and joints or {}) do
+			local a, b
+			if j:IsA("Constraint") then
+				a, b = j.Attachment0 and j.Attachment0.Parent, j.Attachment1 and j.Attachment1.Parent
+			else
+				pcall(function() a, b = j.Part0, j.Part1 end)
+			end
+			for _, p in pairs({ a, b }) do
+				if not seen[p] and p:IsA("BasePart") and not p.Anchored then
+					local model = p:FindFirstAncestorOfClass("Model")
+					if not (model and model:FindFirstChildOfClass("Humanoid")) then
+						seen[p] = true
+						queue[#queue + 1] = p
+						local ar = p.AssemblyRootPart
+						if ar and not got[ar] and not ar.Anchored then got[ar] = true; roots[#roots + 1] = ar end
+					end
+				end
+			end
+		end
+		i += 1
 	end
-	m._root, m._seat = nil, nil
+	return roots
+end
+local function VFlyStill(roots)
+	for _, p in ipairs(roots) do
+		if p.Parent then
+			p.AssemblyLinearVelocity = Vector3.zero
+			p.AssemblyAngularVelocity = Vector3.zero
+		end
+	end
+end
+local function VFlyClear(m)
+	m._root, m._seat, m._parts = nil, nil, nil
 	CAS:UnbindAction("ZenithVFlySink")
 end
 local function VFlyBuild(m, root, seat)
 	VFlyClear(m)
 	m._root, m._seat = root, seat
+	m._parts = VFlyParts(root)
 	-- steer by the seat's orientation, whatever way the vehicle's main part happens to face
 	m._rel = root.CFrame.Rotation:Inverse() * seat.CFrame.Rotation
 	local l = seat.CFrame.LookVector
 	m._yaw = math.atan2(-l.X, -l.Z)
-	m._vel = root.AssemblyLinearVelocity
-	m._att = New("Attachment", { Name = "ZenithVFly" }, root)
-	m._lv = New("LinearVelocity", { Attachment0 = m._att, RelativeTo = Enum.ActuatorRelativeTo.World, VelocityConstraintMode = Enum.VelocityConstraintMode.Vector, MaxForce = math.huge, VectorVelocity = Vector3.zero }, root)
-	m._ao = New("AlignOrientation", { Attachment0 = m._att, Mode = Enum.OrientationAlignmentMode.OneAttachment, RigidityEnabled = false, MaxTorque = math.huge, Responsiveness = 20, CFrame = CFrame.fromOrientation(0, m._yaw, 0) * m._rel:Inverse() }, root)
+	m._rot = root.CFrame.Rotation
+	m._pos = root.Position
+	m._vel = Vector3.zero
 	-- Space is our "up" key here, so stop it from also making you jump out of the seat
 	CAS:BindActionAtPriority("ZenithVFlySink", function() return Enum.ContextActionResult.Sink end, false, Enum.ContextActionPriority.High.Value, Enum.KeyCode.Space)
 end
@@ -718,15 +753,30 @@ Module{ Name = "VehicleFly", Category = "Movement", Desc = "Fly the seat or vehi
 		Toggle("Face Camera", true, "Turns the vehicle to face where the camera looks."),
 	},
 	OnEnable = function(m)
+		m._run = (m._run or 0) + 1
 		local h = Hum()
 		if not (h and h.SeatPart) then ui.Notify("Sit in a seat or vehicle to use VehicleFly", false) end
 		if UIS.TouchEnabled then m._tUp, m._tDn = ui.TouchBtn("UP", 1), ui.TouchBtn("DOWN", 0) end
 	end,
 	OnDisable = function(m)
 		ui.DropTouch(m._tUp); ui.DropTouch(m._tDn); m._tUp, m._tDn = nil, nil
-		local root = m._root
+		local root, parts, pos, rot = m._root, m._parts, m._pos, m._rot
 		VFlyClear(m)
-		if root then root.AssemblyLinearVelocity = Vector3.zero; root.AssemblyAngularVelocity = Vector3.zero end
+		if not (root and root.Parent and parts) then return end
+		-- hold the whole vehicle dead still for a moment so no part carries its speed into the others
+		local run, frames = m._run, 0
+		VFlyStill(parts)
+		local c
+		c = RunService.Heartbeat:Connect(function()
+			frames += 1
+			if frames > 15 or m._run ~= run or not root.Parent then c:Disconnect() return end
+			local delta = (CFrame.new(pos) * rot) * root.CFrame:Inverse()
+			for _, p in ipairs(parts) do
+				if p ~= root and p.Parent then p.CFrame = delta * p.CFrame end
+			end
+			root.CFrame = CFrame.new(pos) * rot
+			VFlyStill(parts)
+		end)
 	end,
 	OnTick = function(m, dt)
 		local h = Hum(); if not h then return end
@@ -736,9 +786,7 @@ Module{ Name = "VehicleFly", Category = "Movement", Desc = "Fly the seat or vehi
 			if m._root then VFlyClear(m) end
 			return
 		end
-		if m._root ~= root or m._seat ~= seat or not m._lv or m._lv.Parent ~= root then
-			VFlyBuild(m, root, seat)
-		end
+		if m._root ~= root or m._seat ~= seat then VFlyBuild(m, root, seat) end
 		local V = m.Values
 		local cf, dir, vert = Camera.CFrame, Vector3.zero, 0
 		if Down(Enum.KeyCode.W) then dir += cf.LookVector end
@@ -757,10 +805,46 @@ Module{ Name = "VehicleFly", Category = "Movement", Desc = "Fly the seat or vehi
 
 		local flat = V["Face Camera"] and Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z) or Vector3.new(dir.X, 0, dir.Z)
 		if flat.Magnitude > 0.05 then m._yaw = math.atan2(-flat.X, -flat.Z) end
-		m._ao.CFrame = CFrame.fromOrientation(0, m._yaw, 0) * m._rel:Inverse()
-		m._lv.VectorVelocity = m._vel
+		m._rot = m._rot:Lerp(CFrame.fromOrientation(0, m._yaw, 0) * m._rel:Inverse(), 1 - math.exp(-8 * dt))
+
+		-- move the vehicle ourselves, every piece by the same amount, so nothing can lag behind or fight it
+		m._pos += m._vel * dt
+		local want = CFrame.new(m._pos) * m._rot
+		local delta = want * root.CFrame:Inverse()
+		for _, p in ipairs(m._parts) do
+			if p ~= root and p.Parent then
+				p.CFrame = delta * p.CFrame
+				p.AssemblyLinearVelocity = m._vel
+				p.AssemblyAngularVelocity = Vector3.zero
+			end
+		end
+		root.CFrame = want
+		root.AssemblyLinearVelocity = m._vel
+		root.AssemblyAngularVelocity = Vector3.zero
 	end }
 end
+
+function ui.StandUp()
+	local h = Hum()
+	if not h then return end
+	h.Sit = false
+	pcall(function() h:ChangeState(Enum.HumanoidStateType.Jumping) end)
+end
+
+Module{ Name = "Sit", Category = "Player", Desc = "Sits your character down wherever you are and keeps you sitting. Turn it off (or use unsit) to stand up.",
+	Settings = { Toggle("Jump To Stand", true, "Pressing jump turns Sit off and stands you up.") },
+	OnEnable = function(m)
+		local h = Hum()
+		if h then h.Sit = true end
+		Hook(m, UIS.JumpRequest, function()
+			if m.Values["Jump To Stand"] then SetEnabled(m, false) end
+		end)
+	end,
+	OnDisable = function() ui.StandUp() end,
+	OnTick = function()
+		local h = Hum()
+		if h and not h.Sit and h.Health > 0 then h.Sit = true end
+	end }
 
 -- AirWalk and Jesus put an invisible floor under your feet (only on your client), so you stand on it
 -- and the normal idle / walking animations play instead of the falling one.
@@ -3045,7 +3129,7 @@ function ui.FindPlayer(q)
 	if q == "" then return nil end
 	local others = {}
 	for _, p in ipairs(Players:GetPlayers()) do if p ~= LP then others[#others + 1] = p end end
-	if q == "me" then return LP end
+	if q == "me" or q == "self" or q == LP.Name:lower() then return LP end
 	if q == "random" then return others[math.random(1, math.max(1, #others))] end
 	if q == "nearest" or q == "closest" then
 		local r, best, bd = Root(), nil, math.huge
@@ -3122,33 +3206,99 @@ Cmd("goto to tp", "goto <player>", "Teleports you to a player.", function(a)
 		Say("Teleported to " .. p.DisplayName)
 	end
 end)
-Cmd("view spectate", "view <player>", "Watches a player through the camera.", function(a)
-	local p = ui.FindPlayer(a[1])
-	if not p then return Say("No player matches '" .. tostring(a[1]) .. "'", false) end
-	local h = p.Character and p.Character:FindFirstChildOfClass("Humanoid")
-	if h then Camera.CameraSubject = h; Say("Viewing " .. p.DisplayName) end
-end)
-Cmd("unview unspectate", "unview", "Puts the camera back on your character.", function()
+-- stops every way of watching someone else (the Spectate module and Player Lookup both re-apply
+-- their target each frame, so just resetting the camera isn't enough)
+function ui.StopViewing()
+	local sm = ui.FindModule("spectate")
+	if sm then SetEnabled(sm, false) end
+	local PL = ui.PL
+	if PL then
+		PL.spectating = nil
+		if PL.win and PL.sel and PL.acts and PL.acts.Parent then Safe(PL.Actions, PL.sel) end
+	end
 	local h = Hum()
-	if h then Camera.CameraSubject = h; Say("Camera reset") end
+	if h then Camera.CameraSubject = h end
+end
+function ui.ViewPlayer(q)
+	if not q then return Say("Usage: view <player>  (view me or unview to stop)", false) end
+	local p = q:lower() == "off" and LP or ui.FindPlayer(q)
+	if not p then return Say("No player matches '" .. q .. "'", false) end
+	ui.StopViewing()
+	if p == LP then return Say("Camera back on you") end
+	local sm = ui.FindModule("spectate")
+	if not sm then return end
+	sm.Values.Target = p.Name
+	Safe(Repaint, sm)
+	SetEnabled(sm, true)
+	Say("Viewing " .. p.DisplayName)
+end
+ui.CmdHooks.view = function(words) ui.ViewPlayer(words[1]) return true end
+ui.CmdHooks.spec = ui.CmdHooks.view
+ui.CmdHooks.spectate = ui.CmdHooks.view
+Cmd("view spec", "view <player>", "Watches a player through the camera.", function(a) ui.ViewPlayer(a[1]) end)
+Cmd("unview unspec unspectate", "unview", "Puts the camera back on your character.", function()
+	ui.StopViewing()
+	Say("Camera reset")
 end)
+Cmd("unfollow", "unfollow", "Stops following.", function()
+	local fm = ui.FindModule("follow")
+	if fm then SetEnabled(fm, false) end
+	local PL = ui.PL
+	if PL then
+		PL.following = nil
+		if PL.win and PL.sel and PL.acts and PL.acts.Parent then Safe(PL.Actions, PL.sel) end
+	end
+	local h, r = Hum(), Root()
+	if h and r then h:MoveTo(r.Position) end
+	Say("Stopped following")
+end)
+Cmd("unfling", "unfling", "Stops all flinging.", function()
+	local fm = ui.FindModule("fling")
+	if fm then SetEnabled(fm, false) end
+	local PL = ui.PL
+	if PL then
+		PL.stickyFling = nil
+		if PL.win and PL.sel and PL.acts and PL.acts.Parent then Safe(PL.Actions, PL.sel) end
+	end
+	Say("Stopped flinging")
+end)
+do
+-- remembers what a value was before a command first changed it, so the un- form can put it back
+ui.Before = {}
+local function Keep(key, value) if ui.Before[key] == nil then ui.Before[key] = value end end
+local function Unset(names, usage, key, label, apply)
+	Cmd(names, usage, "Puts your " .. label .. " back.", function()
+		local v = ui.Before[key]
+		if v == nil then return Say(label .. " hasn't been changed", false) end
+		if pcall(apply, v) then ui.Before[key] = nil; Say(label .. " back to " .. tostring(v)) end
+	end)
+end
+Unset("unws unwalkspeed", "unws", "ws", "WalkSpeed", function(v) Hum().WalkSpeed = v end)
+Unset("unjp unjumppower", "unjp", "jp", "JumpPower", function(v) Hum().JumpPower = v end)
+Unset("unhh unhipheight", "unhipheight", "hh", "HipHeight", function(v) Hum().HipHeight = v end)
+Unset("unfov", "unfov", "fov", "FOV", function(v) Camera.FieldOfView = v end)
 Cmd("ws walkspeed", "ws <number>", "Sets your WalkSpeed.", function(a)
 	local h, n = Hum(), tonumber(a[1])
-	if h and n then h.WalkSpeed = n; Say("WalkSpeed " .. n) else Say("Usage: ws <number>", false) end
+	if h and n then Keep("ws", h.WalkSpeed); h.WalkSpeed = n; Say("WalkSpeed " .. n) else Say("Usage: ws <number>", false) end
 end)
 Cmd("jp jumppower", "jp <number>", "Sets your JumpPower.", function(a)
 	local h, n = Hum(), tonumber(a[1])
-	if h and n then h.UseJumpPower = true; h.JumpPower = n; Say("JumpPower " .. n) else Say("Usage: jp <number>", false) end
+	if h and n then Keep("jp", h.JumpPower); h.UseJumpPower = true; h.JumpPower = n; Say("JumpPower " .. n) else Say("Usage: jp <number>", false) end
 end)
 Cmd("hipheight hh", "hipheight <number>", "Sets your HipHeight.", function(a)
 	local h, n = Hum(), tonumber(a[1])
-	if h and n then h.HipHeight = n; Say("HipHeight " .. n) else Say("Usage: hipheight <number>", false) end
+	if h and n then Keep("hh", h.HipHeight); h.HipHeight = n; Say("HipHeight " .. n) else Say("Usage: hipheight <number>", false) end
 end)
 Cmd("fov", "fov <number>", "Sets your field of view.", function(a)
 	local n = tonumber(a[1])
-	if n then Camera.FieldOfView = math.clamp(n, 1, 120); Say("FOV " .. Camera.FieldOfView) else Say("Usage: fov <number>", false) end
+	if n then Keep("fov", Camera.FieldOfView); Camera.FieldOfView = math.clamp(n, 1, 120); Say("FOV " .. Camera.FieldOfView) else Say("Usage: fov <number>", false) end
 end)
-Cmd("sit", "sit", "Makes your character sit.", function() local h = Hum() if h then h.Sit = true end end)
+end
+Cmd("unsit stand", "unsit", "Stands you up, out of a seat too.", function()
+	local sm = ui.FindModule("sit")
+	if sm then SetEnabled(sm, false) end
+	ui.StandUp()
+end)
 Cmd("reset die", "reset", "Resets your character.", function() local h = Hum() if h then h.Health = 0 end end)
 Cmd("refresh re", "refresh", "Respawns you and puts you back where you were.", function()
 	local r, h = Root(), Hum()
@@ -3359,6 +3509,7 @@ Module{ Name = "AdminCommands", Category = "Utility", Desc = "Control the client
 			if bar.Visible then return end
 			box.Text = pf()
 			bar.Visible = true
+			ui.Pop(bar)
 			task.defer(function()
 				if not bar.Visible then return end
 				box:CaptureFocus()
@@ -4038,7 +4189,7 @@ do
 	Ed.TextService = game:GetService("TextService")
 end
 
-Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executor window: tabbed editor with Studio colors, autocomplete that reads your game, a console, a ScriptBlox browser and a settings page. Use the little tab on the left of your screen to open and close it.",
+Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executor window: tabbed editor with Studio colors, autocomplete that reads your game, snippets, a console, a ScriptBlox browser and a settings page. Use the little tab on the left of your screen to open and close it.",
 	Settings = {
 		Slider("Text Size", 10, 24, 1, 14, "Size of the code."),
 		Mode("Font", { "Code", "RobotoMono", "Inconsolata" }, "Code", "Font used in the editor."),
@@ -4157,6 +4308,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		m._tab = tab
 		local function setOpen(open)
 			win.Visible = open
+			if open then ui.Pop(win) end
 			tab.Text = open and "<" or ">"
 		end
 		tab.MouseButton1Click:Connect(function() setOpen(not win.Visible) end)
@@ -4164,7 +4316,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 
 		-- one container per page, all the same size
 		local pages = {}
-		for _, k in ipairs({ "exec", "console", "hub", "set" }) do
+		for _, k in ipairs({ "exec", "console", "hub", "snip", "set" }) do
 			pages[k] = New("Frame", { Name = k, Position = UDim2.fromOffset(CX, CONT_Y), Size = UDim2.fromOffset(CW, CH), BackgroundTransparency = 1, Visible = false }, win)
 		end
 		local setPage
@@ -4581,18 +4733,42 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 
 		-- ---- script tabs -----------------------------------------------------------------------------------------
 		local tabs = m._tabs
+		local TABFILE = ui.Dir .. "/ExecutorTabs.json"
+		if not tabs and ui.CanFS then
+			-- bring back whatever was open last time, saved or not
+			pcall(function()
+				if not isfile(TABFILE) then return end
+				local d = HttpService:JSONDecode(readfile(TABFILE))
+				local kept = {}
+				for _, t in ipairs(d.tabs) do
+					if type(t.name) == "string" and type(t.text) == "string" and #kept < 8 then
+						kept[#kept + 1] = { name = t.name, text = t.text, path = type(t.path) == "string" and t.path or nil }
+					end
+				end
+				if #kept > 0 then
+					tabs = kept
+					m._tabs, m._cur, m._count = kept, math.clamp(tonumber(d.cur) or 1, 1, #kept), tonumber(d.count) or #kept
+				end
+			end)
+		end
 		if not tabs then
 			tabs = { { name = "Script", text = "-- Zenith Executor\n\nprint(\"Hello from Zenith\")\n" } }
 			m._tabs, m._cur, m._count = tabs, 1, 1
 		end
 		local cur = m._cur or 1
 		local renderTabs
+		local function persist()
+			if not ui.CanFS then return end
+			tabs[cur].text = box.Text
+			pcall(function() ui.WriteFile(TABFILE, HttpService:JSONEncode({ tabs = tabs, cur = cur, count = m._count })) end)
+		end
 		local function loadTab(i)
 			cur, m._cur = i, i
 			setText(tabs[i].text, 1)
 			scroll.CanvasPosition = Vector2.zero
 			hidePopup()
 			renderTabs()
+			persist()
 		end
 		local function switchTab(i)
 			if i == cur or not tabs[i] then return end
@@ -4659,7 +4835,8 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 				end
 			end)
 		end
-		function m._run() runSource(box.Text, "script") end
+		function m._run() persist(); runSource(box.Text, "script") end
+		box.FocusLost:Connect(persist)
 
 		-- ---- saved scripts list (right of the editor) -------------------------------------------------------------
 		local panel = New("ScrollingFrame", { Position = UDim2.fromOffset(EW + 8, TOP), Size = UDim2.fromOffset(PANW, EDH), BackgroundColor3 = K.panel, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, pgE)
@@ -4684,8 +4861,74 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			table.sort(files, function(a, b) return a.name:lower() < b.name:lower() end)
 			return files
 		end
+		-- a safe file name, without the extension
+		local function cleanName(n)
+			n = tostring(n or ""):gsub("%.[Ll][Uu][Aa][Uu]?$", ""):gsub("%.[Tt][Xx][Tt]$", "")
+			n = n:gsub("[/\\]", " "):gsub("[^%w _%-]", ""):gsub("%s+", " "):gsub("^ ", ""):sub(1, 40):gsub(" $", "")
+			return n ~= "" and n or "script"
+		end
+		-- writes a new file without ever replacing a different one: "name", "name 2", "name 3"...
+		local function saveNew(dir, name, data)
+			if type(writefile) ~= "function" or type(isfile) ~= "function" or type(makefolder) ~= "function" or type(isfolder) ~= "function" then
+				return nil, "This executor can't write files"
+			end
+			name = cleanName(name)
+			local final, path, n = name, dir .. "/" .. name .. ".lua", 1
+			local ok, err = pcall(function()
+				Ed.EnsureDirs(path)
+				while isfile(path) and readfile(path) ~= data do
+					n += 1
+					final = name .. " " .. n
+					path = dir .. "/" .. final .. ".lua"
+				end
+				writefile(path, data)
+			end)
+			if not ok then return nil, "Save failed: " .. tostring(err) end
+			return path, final
+		end
+		local prompt
+		local function askName(heading, default, done)
+			if prompt then prompt:Destroy() end
+			local f = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.45), Size = UDim2.fromOffset(300, 112), BackgroundColor3 = K.main, BorderSizePixel = 0, ZIndex = 40, Active = true }, win)
+			prompt = f
+			New("UICorner", { CornerRadius = UDim.new(0, 8) }, f)
+			acc(New("UIStroke", { Thickness = 1 }, f), "Color")
+			New("TextLabel", { Position = UDim2.fromOffset(12, 6), Size = UDim2.new(1, -24, 0, 22), BackgroundTransparency = 1, Text = heading, Font = FONT_B, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 41 }, f)
+			local tb = New("TextBox", { Position = UDim2.fromOffset(12, 34), Size = UDim2.new(1, -24, 0, 30), BackgroundColor3 = K.edit, BorderSizePixel = 0, ClearTextOnFocus = false, Font = FONT, TextSize = 13, TextColor3 = WHITE, Text = default or "", PlaceholderText = "Name", PlaceholderColor3 = K.dim, ZIndex = 41 }, f)
+			New("UICorner", { CornerRadius = UDim.new(0, 6) }, tb)
+			local function finish(ok)
+				if prompt ~= f then return end
+				local text = tb.Text
+				prompt = nil
+				f:Destroy()
+				if ok then done(text) end
+			end
+			local a = button(f, "Save", 12, 72, 134, 30, function() finish(true) end, true)
+			local b = button(f, "Cancel", 154, 72, 134, 30, function() finish(false) end)
+			a.ZIndex, b.ZIndex = 41, 41
+			tb.FocusLost:Connect(function(enter) if enter then finish(true) end end)
+			tb:CaptureFocus()
+		end
+		local function renameFile(f)
+			askName("Rename script", cleanName(f.name), function(text)
+				if cleanName(text) == cleanName(f.name) then return end
+				local ok, data = pcall(readfile, f.path)
+				if not ok or type(data) ~= "string" then return Status("Could not read " .. f.name, false) end
+				local path, final = saveNew(Ed.DIR, text, data)
+				if not path then return Status(final, false) end
+				if type(delfile) == "function" then pcall(delfile, f.path) end
+				for _, t in ipairs(tabs) do if t.path == f.path then t.path, t.name = path, final end end
+				if selPath == f.path then selPath, selName = path, final .. ".lua" end
+				renderTabs(); fillPanel(); persist()
+				Status(type(delfile) == "function" and ("Renamed to " .. final) or ("Saved a copy as " .. final .. " (this executor can't delete files)"))
+			end)
+		end
 		local function openFile(p, label)
 			if type(readfile) ~= "function" then return Status("This executor can't read files", false) end
+			-- already open: just go to that tab
+			for i, t in ipairs(tabs) do
+				if t.path == p then switchTab(i) return Status("Switched to " .. label) end
+			end
 			local ok, data = pcall(readfile, p)
 			if not ok or type(data) ~= "string" then return Status("Could not read " .. label, false) end
 			data = data:gsub("\r", "")
@@ -4708,6 +4951,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 					local ok, data = pcall(readfile, f.path)
 					if ok and type(data) == "string" then runSource(data, f.name) else Status("Could not read " .. f.name, false) end
 				end },
+				{ "Rename", function() renameFile(f) end },
 				{ "Delete", function()
 					if type(delfile) ~= "function" then return Status("This executor has no delfile", false) end
 					local ok = pcall(delfile, f.path)
@@ -4747,7 +4991,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			New("TextLabel", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, Text = "SAVED SCRIPTS", Font = FONT_B, TextSize = 11, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 0 }, panel)
 			local files = collect()
 			if #files == 0 then
-				New("TextLabel", { Size = UDim2.new(1, -4, 0, 60), BackgroundTransparency = 1, Text = "Nothing saved yet. Save File puts scripts in Zenith/Scripts.", Font = FONT, TextSize = 12, TextColor3 = K.dim, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = 1 }, panel)
+				New("TextLabel", { Size = UDim2.new(1, -4, 0, 60), BackgroundTransparency = 1, Text = "Nothing saved yet. Save puts scripts in Zenith/Scripts, and so does Save in the Script Hub.", Font = FONT, TextSize = 12, TextColor3 = K.dim, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = 1 }, panel)
 			end
 			for i, f in ipairs(files) do
 				local picked = selPath == f.path
@@ -4789,7 +5033,8 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		end)
 
 		-- ---- bottom buttons --------------------------------------------------------------------------------------
-		local BW, GAP, BY = 92, 8, CH - 34
+		local GAP, BY = 6, CH - 34
+		local BW = math.min(92, math.floor((EW - 5 * GAP) / 6))
 		local function bx(i) return (i - 1) * (BW + GAP) end
 		button(pgE, "Execute", bx(1), BY, BW, 32, function() m._run() end, true)
 		button(pgE, "Clear", bx(2), BY, BW, 32, function() setText("", 1); Status("Cleared"); box:CaptureFocus() end)
@@ -4802,22 +5047,25 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			local ok, data = pcall(readfile, selPath)
 			if ok and type(data) == "string" then runSource(data, selName) else Status("Could not read " .. selName, false) end
 		end)
-		button(pgE, "Save File", bx(5), BY, BW, 32, function()
-			if type(writefile) ~= "function" or type(isfolder) ~= "function" or type(makefolder) ~= "function" then
-				return Status("This executor can't write files", false)
-			end
+		local function saveAs()
 			local t = tabs[cur]
-			-- writes straight to Zenith/Scripts/<tab name>.lua, or back to the file the tab came from
-			local path = t.path or Ed.Clean(t.name)
-			local ok, err = pcall(function() Ed.EnsureDirs(path) writefile(path, box.Text) end)
-			if ok then
-				t.path, t.text = path, box.Text
+			askName("Save script as", cleanName(t.name), function(name)
+				local path, final = saveNew(Ed.DIR, name, box.Text)
+				if not path then return Status(final, false) end
+				t.path, t.name = path, final
+				selPath, selName = path, final .. ".lua"
+				renderTabs(); fillPanel(); persist()
 				Status("Saved to " .. path)
-				fillPanel()
-			else
-				Status("Save failed: " .. tostring(err), false)
-			end
+			end)
+		end
+		button(pgE, "Save", bx(5), BY, BW, 32, function()
+			local t = tabs[cur]
+			if not t.path then return saveAs() end
+			if type(writefile) ~= "function" then return Status("This executor can't write files", false) end
+			local ok, err = pcall(function() Ed.EnsureDirs(t.path) writefile(t.path, box.Text) end)
+			if ok then persist(); fillPanel(); Status("Saved to " .. t.path) else Status("Save failed: " .. tostring(err), false) end
 		end)
+		button(pgE, "Save As", bx(6), BY, BW, 32, saveAs)
 		button(pgE, "Copy Script", EW + 8, BY, PANW, 32, function()
 			if type(setclipboard) == "function" then
 				setclipboard(box.Text)
@@ -4891,20 +5139,27 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		local function hubCard(s, order)
 			local f = New("Frame", { Size = UDim2.new(1, 0, 0, 54), BackgroundColor3 = K.panel, BorderSizePixel = 0, LayoutOrder = order }, hubList)
 			New("UICorner", { CornerRadius = UDim.new(0, 6) }, f)
-			New("TextLabel", { Position = UDim2.fromOffset(10, 6), Size = UDim2.new(1, -250, 0, 20), BackgroundTransparency = 1, Text = tostring(s.title or "Untitled"), Font = FONT_B, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, f)
+			New("TextLabel", { Position = UDim2.fromOffset(10, 6), Size = UDim2.new(1, -326, 0, 20), BackgroundTransparency = 1, Text = tostring(s.title or "Untitled"), Font = FONT_B, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, f)
 			local tags = {}
 			if s.isUniversal then tags[#tags + 1] = '<font color="#8fd0ff">UNIVERSAL</font>' end
 			if s.verified then tags[#tags + 1] = '<font color="#6ed282">VERIFIED</font>' end
 			if s.key then tags[#tags + 1] = '<font color="#ffbe50">KEY</font>' end
 			if s.isPatched then tags[#tags + 1] = '<font color="#ff6969">PATCHED</font>' end
 			local gname = s.game and s.game.name or "Unknown game"
-			New("TextLabel", { Position = UDim2.fromOffset(10, 28), Size = UDim2.new(1, -250, 0, 18), BackgroundTransparency = 1, RichText = true, Text = (tostring(gname):gsub("[<>&]", "")) .. "  -  " .. tostring(s.views or 0) .. " views" .. (#tags > 0 and ("   " .. table.concat(tags, "  ")) or ""), Font = FONT, TextSize = 11, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, f)
+			New("TextLabel", { Position = UDim2.fromOffset(10, 28), Size = UDim2.new(1, -326, 0, 18), BackgroundTransparency = 1, RichText = true, Text = (tostring(gname):gsub("[<>&]", "")) .. "  -  " .. tostring(s.views or 0) .. " views" .. (#tags > 0 and ("   " .. table.concat(tags, "  ")) or ""), Font = FONT, TextSize = 11, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, f)
 			local function mini(text, xo, cb, primary)
 				local b = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, xo, 0.5, 0), Size = UDim2.fromOffset(70, 28), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = text, Font = FONT_B, TextSize = 12, TextColor3 = WHITE }, f)
 				New("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
 				if primary then acc(b, "BackgroundColor3") else hov(b, K.btn, K.btnHi) end
 				b.MouseButton1Click:Connect(cb)
 			end
+			mini("Save", -8 - 228, function()
+				withSource(s, function(src)
+					local path, final = saveNew(Ed.DIR, tostring(s.title or "script"), src)
+					if not path then return Status(final, false) end
+					Status("Saved '" .. final .. "' - it's in your saved scripts on the Execution page")
+				end)
+			end)
 			mini("Run", -8 - 152, function() withSource(s, function(src) runSource(src, tostring(s.title)) end) end, true)
 			mini("Edit", -8 - 76, function()
 				withSource(s, function(src)
@@ -4954,6 +5209,126 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		button(pgH, "Prev", CW - 170, 0, 80, 30, function() if hubPage > 1 then hubGo(hubQuery, hubPage - 1) end end)
 		button(pgH, "Next", CW - 80, 0, 80, 30, function() if hubPage < hubTotal then hubGo(hubQuery, hubPage + 1) end end)
 		local hubLoaded = false
+
+		-- ================================================================================================
+		-- snippets: small pieces of code to drop into the editor. $ marks where the cursor ends up
+		-- ================================================================================================
+		local fillSnips
+		do
+			local pgN = pages.snip
+			local SNIPDIR = ui.Dir .. "/Snippets"
+			local SNIPS = {
+				{ "loadstring(http)", 'loadstring(game:HttpGet("$"))()' },
+				{ "Connect function", 'game.Players.PlayerAdded:Connect(function(plr)\n    $\nend)' },
+				{ "task.spawn", 'task.spawn(function()\n    $\nend)' },
+				{ "while true", 'while true do\n    $\n    task.wait()\nend' },
+				{ "for in pairs", 'for i, v in pairs($) do\n    \nend' },
+				{ "for in ipairs", 'for i, v in ipairs($) do\n    \nend' },
+				{ "pcall", 'local ok, err = pcall(function()\n    $\nend)' },
+				{ "GetService", 'local svc = game:GetService("$")' },
+				{ "RenderStepped", 'game:GetService("RunService").RenderStepped:Connect(function(dt)\n    $\nend)' },
+				{ "InputBegan", 'game:GetService("UserInputService").InputBegan:Connect(function(input, gp)\n    if gp then return end\n    $\nend)' },
+				{ "Touched", '$.Touched:Connect(function(hit)\n    \nend)' },
+				{ "Teleport to", 'game.Players.LocalPlayer.Character:PivotTo(CFrame.new($))' },
+			}
+			local LW = 180
+			local list = New("ScrollingFrame", { Size = UDim2.fromOffset(LW, CH), BackgroundColor3 = K.panel, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, pgN)
+			New("UICorner", { CornerRadius = UDim.new(0, 6) }, list)
+			New("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+			New("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 4), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 4) }, list)
+			local view = New("ScrollingFrame", { Position = UDim2.fromOffset(LW + 8, 0), Size = UDim2.fromOffset(CW - LW - 8, CH - 40), BackgroundColor3 = K.edit, BorderSizePixel = 0, ScrollBarThickness = 5, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.XY }, pgN)
+			New("UICorner", { CornerRadius = UDim.new(0, 6) }, view)
+			New("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingTop = UDim.new(0, 8) }, view)
+			local code = New("TextLabel", { Size = UDim2.fromOffset(0, 0), AutomaticSize = Enum.AutomaticSize.XY, BackgroundTransparency = 1, Text = "", Font = Enum.Font.Code, TextSize = 14, TextColor3 = K.text, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top }, view)
+			local picked
+
+			local function mine()
+				local out = {}
+				if type(listfiles) ~= "function" then return out end
+				pcall(function()
+					for _, f in ipairs(listfiles(SNIPDIR)) do
+						local path = tostring(f)
+						local nm = path:match("([^/\\]+)%.lua$")
+						if nm then out[#out + 1] = { nm, readfile(path), path = path } end
+					end
+				end)
+				table.sort(out, function(a, b) return a[1]:lower() < b[1]:lower() end)
+				return out
+			end
+			-- what actually gets typed: built-in ones drop the $ marker, yours are left exactly as saved
+			local function textOf(sn)
+				if sn.path then return sn[2], nil end
+				local at = sn[2]:find("$", 1, true)
+				return (sn[2]:gsub("%$", "", 1)), at
+			end
+
+			fillSnips = function()
+				for _, c in ipairs(list:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+				local order = 0
+				local function header(text)
+					order += 1
+					New("TextLabel", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, Text = text, Font = FONT_B, TextSize = 11, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = order }, list)
+				end
+				local function row(sn)
+					order += 1
+					local on = picked and picked[1] == sn[1] and picked.path == sn.path
+					if on then picked = sn; code.Text = textOf(sn) end
+					local b = New("TextButton", { Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = on and K.pick or K.panel, BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. sn[1], Font = FONT, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = order }, list)
+					New("UICorner", { CornerRadius = UDim.new(0, 3) }, b)
+					if not on then hov(b, K.panel, K.btn) end
+					b.MouseButton1Click:Connect(function() picked = sn; code.Text = textOf(sn); fillSnips() end)
+				end
+				local own = mine()
+				if #own > 0 then
+					header("YOURS")
+					for _, sn in ipairs(own) do row(sn) end
+				end
+				header("BUILT IN")
+				for _, sn in ipairs(SNIPS) do row(sn) end
+				if not picked then picked = SNIPS[1]; fillSnips() end
+			end
+
+			local BW2 = math.min(104, math.floor((CW - LW - 8 - 4 * 6) / 5))
+			local function sx(i) return LW + 8 + (i - 1) * (BW2 + 6) end
+			button(pgN, "Insert", sx(1), CH - 32, BW2, 32, function()
+				if not picked then return end
+				local text, at = textOf(picked)
+				local here = math.clamp(lastCursor, 1, #box.Text + 1)
+				local body = box.Text
+				setPage("exec")
+				setText(body:sub(1, here - 1) .. text .. body:sub(here), here + (at and at - 1 or #text))
+				box:CaptureFocus()
+				persist()
+			end, true)
+			button(pgN, "Run", sx(2), CH - 32, BW2, 32, function()
+				if not picked then return end
+				runSource((textOf(picked)), picked[1])
+			end)
+			button(pgN, "Copy", sx(3), CH - 32, BW2, 32, function()
+				if not picked then return end
+				if type(setclipboard) ~= "function" then return Status("This executor has no setclipboard", false) end
+				setclipboard((textOf(picked)))
+				Status("Copied " .. picked[1])
+			end)
+			button(pgN, "New", sx(4), CH - 32, BW2, 32, function()
+				if box.Text:match("^%s*$") then return Status("Write something in the editor first, then press New to keep it as a snippet", false) end
+				askName("Save the editor as a snippet", cleanName(tabs[cur].name), function(name)
+					local path, final = saveNew(SNIPDIR, name, box.Text)
+					if not path then return Status(final, false) end
+					picked = { final, box.Text, path = path }
+					fillSnips()
+					Status("Added snippet " .. final)
+				end)
+			end)
+			button(pgN, "Delete", sx(5), CH - 32, BW2, 32, function()
+				if not picked or not picked.path then return Status("Built-in snippets can't be deleted", false) end
+				if type(delfile) ~= "function" then return Status("This executor has no delfile", false) end
+				if not pcall(delfile, picked.path) then return Status("Could not delete " .. picked[1], false) end
+				Status("Deleted " .. picked[1])
+				picked = nil
+				fillSnips()
+			end)
+		end
 
 		-- ================================================================================================
 		-- settings page
@@ -5034,7 +5409,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		-- ================================================================================================
 		-- sidebar and page switching
 		-- ================================================================================================
-		local TITLES = { exec = "Execution", console = "Output", hub = "Script Hub", set = "Settings" }
+		local TITLES = { exec = "Execution", console = "Output", hub = "Script Hub", snip = "Snippets", set = "Settings" }
 		local sideBtns = {}
 		setPage = function(p)
 			for k, f in pairs(pages) do f.Visible = k == p end
@@ -5044,6 +5419,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 				s.bar.Visible = k == p
 			end
 			if p == "exec" then fillPanel()
+			elseif p == "snip" then fillSnips()
 			elseif p == "set" then buildSettings()
 			elseif p == "hub" and not hubLoaded then hubLoaded = true; hubGo("", 1)
 			elseif p == "console" then task.defer(function() logScroll.CanvasPosition = Vector2.new(0, 1e6) end) end
@@ -5079,7 +5455,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			b.MouseLeave:Connect(function() b.BackgroundColor3 = (m._page == key) and K.main or K.side end)
 			sideBtns[key] = { btn = b, bar = barF }
 		end
-		-- order from the top: Execution, Script Hub, Output, Settings
+		-- order from the top: Execution, Script Hub, Snippets, Output, Settings
 		sideBtn("exec", 1, function(c)   -- paper plane
 			poly(c, { 22, 2, 15, 22, 11, 13, 2, 9 }, true)
 			seg(c, 22 * K24, 2 * K24, 11 * K24, 13 * K24, 2)
@@ -5088,12 +5464,18 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			poly(c, { 2, 6, 2, 19, 4, 21, 20, 21, 22, 19, 22, 9, 20, 7, 11, 7, 9, 4, 4, 4, 2, 6 }, false)
 			seg(c, 2 * K24, 10 * K24, 22 * K24, 10 * K24, 2)
 		end)
-		sideBtn("console", 3, function(c) -- </>
+		sideBtn("snip", 3, function(c)    -- scissors
+			poly(c, { 4, 4, 8, 4, 8, 8, 4, 8 }, true)
+			poly(c, { 4, 16, 8, 16, 8, 20, 4, 20 }, true)
+			seg(c, 8 * K24, 8 * K24, 21 * K24, 19 * K24, 2)
+			seg(c, 8 * K24, 16 * K24, 21 * K24, 5 * K24, 2)
+		end)
+		sideBtn("console", 4, function(c) -- </>
 			poly(c, { 16, 18, 22, 12, 16, 6 }, false)
 			poly(c, { 8, 6, 2, 12, 8, 18 }, false)
 			seg(c, 14 * K24, 4 * K24, 10 * K24, 20 * K24, 2)
 		end)
-		sideBtn("set", 4, function(c)    -- sliders
+		sideBtn("set", 5, function(c)    -- sliders
 			for k = 0, 2 do
 				bar(c, 2, 5 + k * 7 - 1, 20, 2)
 				local kx = ({ 15, 6, 12 })[k + 1]
@@ -5128,7 +5510,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		m._restyle("init")
 		setPage(m._page or "exec")
 		setOpen(true)
-		m._getText = function() tabs[cur].text = box.Text end
+		m._getText = function() tabs[cur].text = box.Text; persist() end
 	end,
 	OnDisable = function(m)
 		if m._getText then m._getText() end
@@ -5162,6 +5544,7 @@ function ui.NewWindow(name, title, W, H, onClose, noDrag)
 	end
 	local line = New("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0 }, bar)
 	ui.StyleLine(line, 0, bar)
+	ui.Pop(win)
 	return win, W, H
 end
 
@@ -6953,6 +7336,7 @@ function ui.PL.Build()
 	local BG = Color3.fromRGB(18, 18, 25)
 	local win = New("Frame", { Name = "ZenithLookup", Size = UDim2.fromOffset(W, H), Position = UDim2.fromOffset((vp.X - W) / 2, (vp.Y - H) / 2), BackgroundColor3 = BG, BorderSizePixel = 0, ZIndex = 60, ClipsDescendants = true }, ui.Gui)
 	PL.win = win
+	ui.Pop(win)
 	New("UICorner", { CornerRadius = UDim.new(0, 10) }, win)
 	local stroke = New("UIStroke", { Thickness = 1.5, Transparency = 0.35 }, win)
 	AddPainter(stroke, function() stroke.Color = Accent(0.2) end)
@@ -8531,18 +8915,31 @@ do
 local NotifHolder = New("Frame", { AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -14, 1, -14), Size = UDim2.fromOffset(240, 320), BackgroundTransparency = 1, ZIndex = 50 }, Gui)
 New("UIListLayout", { VerticalAlignment = Enum.VerticalAlignment.Bottom, HorizontalAlignment = Enum.HorizontalAlignment.Right, Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, NotifHolder)
 local notifCount = 0
+-- a quick ease-in for things that appear
+function ui.Pop(f)
+	local sc = f:FindFirstChild("ZPop") or New("UIScale", { Name = "ZPop" }, f)
+	sc.Scale = 0.94
+	TweenService:Create(sc, TweenInfo.new(0.16, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+end
 function ui.Notify(text, good)
 	if not Notifs.Enabled then return end
 	notifCount += 1
-	local f = New("Frame", { Size = UDim2.fromOffset(230, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C_HEAD, BackgroundTransparency = 0.1, BorderSizePixel = 0, LayoutOrder = notifCount }, NotifHolder)
-	New("Frame", { Size = UDim2.new(0, 3, 1, 0), BorderSizePixel = 0, BackgroundColor3 = good == false and Color3.fromRGB(255, 80, 90) or Accent() }, f)
+	local f = New("Frame", { Size = UDim2.fromOffset(230, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C_HEAD, BackgroundTransparency = 1, BorderSizePixel = 0, LayoutOrder = notifCount }, NotifHolder)
+	New("UICorner", { CornerRadius = UDim.new(0, 6) }, f)
+	local edge = New("Frame", { Position = UDim2.fromOffset(3, 5), Size = UDim2.new(0, 3, 1, -10), BorderSizePixel = 0, BackgroundColor3 = good == false and Color3.fromRGB(255, 80, 90) or Accent() }, f)
+	New("UICorner", { CornerRadius = UDim.new(1, 0) }, edge)
 	-- long messages wrap onto more lines and the box grows taller to fit them
 	local l = New("TextLabel", { Size = UDim2.new(1, -16, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, Position = UDim2.fromOffset(12, 0), BackgroundTransparency = 1, Text = text, Font = FONT, TextSize = 13, TextColor3 = WHITE, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top }, f)
 	New("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6) }, l)
+	l.TextTransparency = 1
+	ui.Pop(f)
+	TweenService:Create(f, TweenInfo.new(0.16), { BackgroundTransparency = 0.1 }):Play()
+	TweenService:Create(l, TweenInfo.new(0.16), { TextTransparency = 0 }):Play()
 	task.delay(Notifs.Values.Duration, function()
 		if f.Parent then
 			TweenService:Create(f, TweenInfo.new(0.3), { BackgroundTransparency = 1 }):Play()
 			TweenService:Create(l, TweenInfo.new(0.3), { TextTransparency = 1 }):Play()
+			TweenService:Create(edge, TweenInfo.new(0.3), { BackgroundTransparency = 1 }):Play()
 			task.wait(0.3)
 			f:Destroy()
 		end
