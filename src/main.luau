@@ -1504,7 +1504,7 @@ Module{ Name = "Blink", Category = "Player", Desc = "Pauses what the server sees
 Module{ Name = "Fling", Category = "Player", Desc = "While it is on, anyone who touches you gets flung away. You move and look completely normal, even while walking or jumping.",
 	Settings = { Slider("Power", 1000, 100000, 1000, 10000, "How hard people are launched. Higher flings farther but is harder on your own connection.") },
 	OnEnable = function(m)
-		m._until, m._dir, m._last = 0, Vector3.new(0, 1, 0), {}
+		m._until, m._dir, m._last, m._home = 0, Vector3.new(0, 1, 0), {}, nil
 		local function hook()
 			local r = Root(); if not r then return end
 			Hook(m, r.Touched, function(hit)
@@ -1520,6 +1520,11 @@ Module{ Name = "Fling", Category = "Player", Desc = "While it is on, anyone who 
 				local dir = rr.Position - hit.Position
 				if dir.Magnitude < 0.01 then dir = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5) end
 				m._dir = dir.Unit
+				-- the exact moment the burst starts is the one true, unflung position - opening a
+				-- command bar or a menu mid-burst can hitch the game for a frame or two, which is
+				-- enough for the velocity spike to briefly move you for real before it gets zeroed;
+				-- snapping back to this every frame below catches that no matter how bad the hitch is
+				m._home = rr.CFrame
 				m._until = now + 0.3
 			end)
 		end
@@ -1529,15 +1534,18 @@ Module{ Name = "Fling", Category = "Player", Desc = "While it is on, anyone who 
 			if os.clock() >= m._until then return end
 			local r = Root(); if r then r.AssemblyLinearVelocity = m._dir * m.Values.Power + Vector3.new(0, m.Values.Power * 0.6, 0) end
 		end)
-		-- put your real velocity back before the camera or your own humanoid ever sees the spike
-		Hook(m, RunService.RenderStepped, function()
+		-- put your real velocity AND your real position back before the camera or your own humanoid
+		-- ever sees the spike, however many frames it took to get here
+		local function restore()
 			if os.clock() >= m._until then return end
-			local r = Root(); if r then r.AssemblyLinearVelocity = Vector3.zero end
-		end)
-		Hook(m, RunService.Stepped, function()
-			if os.clock() >= m._until then return end
-			local r = Root(); if r then r.AssemblyLinearVelocity = Vector3.zero end
-		end)
+			local r = Root()
+			if r then
+				r.AssemblyLinearVelocity = Vector3.zero
+				if m._home then pcall(function() r.CFrame = m._home end) end
+			end
+		end
+		Hook(m, RunService.RenderStepped, restore)
+		Hook(m, RunService.Stepped, restore)
 	end,
 	OnDisable = function(m)
 		m._until = 0
@@ -6753,10 +6761,39 @@ function ui.PL.FlingTo(p)
 		PL.flinging = false
 	end)
 end
+-- keeps re-casting FlingTo on the same player every so often until turned off, so you don't have
+-- to keep clicking or re-typing the command - each cast fully finishes (0.4s) before the next one
+-- fires, so this never overlaps itself
+function ui.PL.ToggleSticky(p, btn)
+	local PL = ui.PL
+	if PL.stickyFling == p then
+		PL.stickyFling = nil
+		if btn and btn.Parent then btn.Text = "Keep Flinging" end
+		return false
+	end
+	PL.stickyFling = p
+	if btn and btn.Parent then btn.Text = "Stop Flinging" end
+	local nextAt = 0
+	table.insert(PL.conns, Conn(RunService.Heartbeat, function()
+		if PL.stickyFling ~= p then return end
+		if not p.Parent then PL.stickyFling = nil; return end
+		local now = os.clock()
+		if now < nextAt then return end
+		nextAt = now + 0.6
+		ui.PL.FlingTo(p)
+	end))
+	return true
+end
 ui.CmdHooks.fling = function(words)
 	if tonumber(words[1]) then return false end
 	local p = ui.FindPlayer(words[1])
 	if not p or p == LP then ui.Notify("No player matches '" .. tostring(words[1]) .. "'", false) return true end
+	local mode = (words[2] or ""):lower()
+	if mode == "keep" or mode == "stick" or mode == "sticky" then
+		local on = ui.PL.ToggleSticky(p)
+		ui.Notify((on and "Will keep flinging " or "Stopped flinging ") .. p.DisplayName, true)
+		return true
+	end
 	ui.PL.FlingTo(p)
 	ui.Notify("Flinging " .. p.DisplayName, true)
 	return true
@@ -6803,6 +6840,7 @@ function ui.PL.Actions(u)
 			end))
 		end)
 		add("Fling", function() ui.PL.FlingTo(p) end)
+		add(PL.stickyFling == p and "Stop Flinging" or "Keep Flinging", function(b) ui.PL.ToggleSticky(p, b) end)
 	end
 	add("Copy Username", function() ui.PL.Copy(u.name, "Username") end)
 	add("Copy User ID", function() ui.PL.Copy(tostring(u.id), "User ID") end)
