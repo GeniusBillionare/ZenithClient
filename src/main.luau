@@ -553,6 +553,262 @@ local D_DIST = "Players farther away than this (in studs) are ignored."
 local D_TARGET = "Which player to use. Left-click for the next player, right-click for the previous one."
 
 ----------------------------------------------------------------------
+-- CUSTOM MODULES: your own modules, written in the executor's Modules page. The API reads like
+-- Rayfield's. Each one is a file in Zenith/Modules and is loaded every time Zenith starts.
+----------------------------------------------------------------------
+ui.CM = { files = {} } -- files[fileName] = { defs = {...} }
+do
+local CM = ui.CM
+CM.Dir = ui.Dir .. "/Modules"
+
+local function key(s) return (tostring(s):lower():gsub("[%s_%-]", "")) end
+CM.Key = key
+
+local function report(name, what, err)
+	warn("[Zenith] custom module '" .. name .. "' " .. what .. ": " .. tostring(err))
+	if ui.Notify and ui.Gui then pcall(ui.Notify, name .. " " .. what .. " error (see Output): " .. tostring(err), false) end
+end
+-- user code runs on its own thread so it can wait, and an error never takes Zenith down
+local function run(name, what, fn, ...)
+	if type(fn) ~= "function" then return end
+	task.spawn(function(...)
+		local ok, err = pcall(fn, ...)
+		if not ok then report(name, what, err) end
+	end, ...)
+end
+
+-- turns what a script declared into a real Zenith module
+local function build(b, fileName)
+	local def = { Name = b.Name, Category = b.Category, Desc = b.Desc, Settings = b.settings, Custom = true, File = fileName }
+	def.OnChanged = function(d, name)
+		local cb = b.callbacks[name]
+		if cb then run(d.Name, "setting", cb, d.Values[name]) end
+	end
+	if b.Type == "Action" then
+		def.Action = function(d) run(d.Name, "action", b.Callback) end
+	else
+		def.OnEnable = function(d)
+			for _, k in ipairs(b.keybinds) do
+				Hook(d, game:GetService("UserInputService").InputBegan, function(input, gp)
+					if not gp and input.KeyCode.Name == d.Values[k.name] then run(d.Name, "keybind", k.fn) end
+				end)
+			end
+			if type(b.OnRender) == "function" then
+				d.OnRender = function(_, dt)
+					local ok, err = pcall(b.OnRender, dt)
+					if not ok then d.OnRender = nil; report(d.Name, "OnRender", err) end
+				end
+			end
+			if type(b.OnTick) == "function" then
+				d.OnTick = function(_, dt)
+					local ok, err = pcall(b.OnTick, dt)
+					if not ok then d.OnTick = nil; report(d.Name, "OnTick", err) end
+				end
+			end
+			run(d.Name, "OnEnable", b.OnEnable)
+		end
+		def.OnDisable = function(d)
+			for _, inst in ipairs(b.owned) do pcall(function() inst:Destroy() end) end
+			table.clear(b.owned)
+			run(d.Name, "OnDisable", b.OnDisable)
+		end
+	end
+	return def
+end
+
+-- the object a script gets back from Zenith:CreateModule
+local function newModule(opts)
+	assert(type(opts) == "table", "CreateModule needs a table, like { Name = \"My Module\" }")
+	local name = tostring(opts.Name or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	assert(key(name) ~= "", "give the module a Name")
+	local category = tostring(opts.Category or "Custom"):gsub("^%s+", ""):gsub("%s+$", ""):sub(1, 16)
+	if category == "" then category = "Custom" end
+	assert(key(category) ~= "settings" and key(category) ~= "hub", "that category name is taken")
+	local kind = tostring(opts.Type or "Toggle")
+	assert(kind == "Toggle" or kind == "Hold" or kind == "Action", "Type must be \"Toggle\", \"Hold\" or \"Action\"")
+	local bind = opts.Keybind
+	if type(bind) == "string" and bind ~= "" then
+		local ok, k = pcall(function() return Enum.KeyCode[bind] end)
+		assert(ok, "unknown Keybind: " .. bind)
+		bind = k
+	elseif bind == "" then bind = nil end
+
+	local b = {
+		Name = name, Category = category, Desc = tostring(opts.Description or "A custom module."), Type = kind, Bind = bind,
+		OnEnable = opts.OnEnable, OnDisable = opts.OnDisable, OnTick = opts.OnTick, OnRender = opts.OnRender, Callback = opts.Callback,
+		settings = {}, callbacks = {}, keybinds = {}, owned = {},
+	}
+	local function add(s, cb)
+		assert(type(s.Name) == "string" and s.Name ~= "", "every control needs a Name")
+		for _, o in ipairs(b.settings) do assert(o.Name ~= s.Name, "two controls are named " .. s.Name) end
+		b.settings[#b.settings + 1] = s
+		if cb then b.callbacks[s.Name] = cb end
+	end
+	local function opt(o) assert(type(o) == "table", "controls take a table, like { Name = \"Speed\" }") return o end
+	function b:CreateSlider(o)
+		opt(o)
+		local r = o.Range or { 0, 100 }
+		add(Slider(o.Name, r[1], r[2], o.Increment or 1, o.CurrentValue or r[1], o.Description), o.Callback)
+		return self
+	end
+	function b:CreateToggle(o)
+		opt(o); add(Toggle(o.Name, o.CurrentValue == true, o.Description), o.Callback) return self
+	end
+	function b:CreateDropdown(o)
+		opt(o)
+		assert(o.Options, o.Name .. ": a dropdown needs Options")
+		local first = o.CurrentOption
+		add(Mode(o.Name, o.Options, first, o.Description), o.Callback)
+		return self
+	end
+	function b:CreateColorPicker(o)
+		opt(o); add(ColorSet(o.Name, o.Color or Color3.new(1, 1, 1), o.Description), o.Callback) return self
+	end
+	function b:CreateInput(o)
+		opt(o)
+		add({ Name = o.Name, Type = "Text", Default = o.CurrentValue or "", Placeholder = o.PlaceholderText, Desc = o.Description }, o.Callback)
+		return self
+	end
+	function b:CreateKeybind(o)
+		opt(o)
+		add(ui.Key(o.Name, o.CurrentKeybind or "E", o.Description))
+		if o.Callback then b.keybinds[#b.keybinds + 1] = { name = o.Name, fn = o.Callback } end
+		return self
+	end
+	function b:CreateButton(o)
+		opt(o)
+		add(Button(o.Name, o.Description, function() run(name, "button", o.Callback) end))
+		return self
+	end
+	function b:CreateSection(text) b.settings[#b.settings + 1] = ui.Header(tostring(text)) return self end
+
+	-- live state
+	function b:Get(n)
+		if self.def then return self.def.Values[n] end
+		for _, s in ipairs(b.settings) do if s.Name == n then return s.Default end end
+	end
+	function b:Set(n, v)
+		local d = self.def
+		if not d then return end
+		d.Values[n] = v
+		d:OnChanged(n)
+		Safe(Repaint, d)
+	end
+	function b:IsEnabled() return self.def ~= nil and self.def.Enabled end
+	function b:Enable() if self.def then SetEnabled(self.def, true) end end
+	function b:Disable() if self.def then SetEnabled(self.def, false) end end
+	-- connections are dropped and added instances destroyed when the module turns off
+	function b:Connect(signal, fn)
+		assert(self.def, "call Connect from inside OnEnable")
+		Hook(self.def, signal, fn)
+	end
+	function b:Add(inst) b.owned[#b.owned + 1] = inst return inst end
+	return b
+end
+
+-- the Zenith global every custom module sees
+local function api(pending)
+	local Z = {}
+	Z.Players, Z.LocalPlayer = Players, LP
+	Z.RunService, Z.UserInputService = game:GetService("RunService"), game:GetService("UserInputService")
+	Z.TweenService, Z.Workspace = game:GetService("TweenService"), workspace
+	function Z:CreateModule(o) local b = newModule(o) pending[#pending + 1] = b return b end
+	function Z:GetCharacter() return LP.Character end
+	function Z:GetRoot() return Root() end
+	function Z:GetHumanoid() return Hum() end
+	function Z:GetCamera() return workspace.CurrentCamera end
+	function Z:Notify(text, good) if ui.Notify then ui.Notify(tostring(text), good ~= false) end end
+	function Z:IsKeyDown(k) return Z.UserInputService:IsKeyDown(type(k) == "string" and Enum.KeyCode[k] or k) and not Typing() end
+	function Z:FindPlayers(q) return ui.FindPlayers and ui.FindPlayers(q) or {} end
+	function Z:SetModule(n, on) local m = ui.FindModule and ui.FindModule(n) if m then SetEnabled(m, on) end return m ~= nil end
+	return Z
+end
+
+-- compiles and runs one script, without touching anything yet. returns the declared modules
+function CM.Compile(src, label)
+	if type(loadstring) ~= "function" then return nil, "this executor has no loadstring" end
+	-- on the same line as the first line of the script, so error line numbers stay right
+	local fn, err = loadstring("local Zenith = ...; " .. src, "=" .. label)
+	if not fn then return nil, tostring(err) end
+	local pending = {}
+	local co = coroutine.create(fn)
+	local ok, e = coroutine.resume(co, api(pending))
+	if not ok then return nil, tostring(e) end
+	if coroutine.status(co) ~= "dead" then return nil, "the top of the script can't wait; put waiting code inside OnEnable" end
+	if #pending == 0 then return nil, "the script never called Zenith:CreateModule" end
+	return pending
+end
+
+-- names must not clash with anything already there (except what this same file had before)
+function CM.Check(pending, fileName)
+	local seen = {}
+	for _, b in ipairs(pending) do
+		local k = key(b.Name)
+		if seen[k] then return "two modules are named " .. b.Name end
+		seen[k] = true
+		for _, m in ipairs(Modules) do
+			if key(m.Name) == k and m.File ~= fileName then return "there is already a module named " .. m.Name end
+		end
+	end
+end
+
+function CM.Register(pending, fileName)
+	local defs = {}
+	for _, b in ipairs(pending) do
+		if not ByCat[b.Category] then
+			-- reuse an existing category whatever the capitals
+			for _, c in ipairs(Categories) do if key(c) == key(b.Category) then b.Category = c end end
+		end
+		if not ByCat[b.Category] then
+			Categories[#Categories + 1] = b.Category
+			CatDesc[b.Category] = "Your own modules."
+			ByCat[b.Category] = {}
+		end
+		local def = build(b, fileName)
+		Module(def)
+		if b.Type == "Hold" then def.BindMode = "Hold" end
+		def.Bind = b.Bind
+		b.def = def
+		defs[#defs + 1] = def
+	end
+	CM.files[fileName] = { defs = defs }
+	return defs
+end
+
+function CM.List()
+	local out = {}
+	if type(listfiles) ~= "function" then return out end
+	pcall(function()
+		for _, f in ipairs(listfiles(CM.Dir)) do
+			local nm = tostring(f):match("([^/\\]+)%.lua$")
+			if nm then out[#out + 1] = nm end
+		end
+	end)
+	table.sort(out, function(a, b) return a:lower() < b:lower() end)
+	return out
+end
+function CM.Path(fileName) return CM.Dir .. "/" .. fileName .. ".lua" end
+
+-- at startup, before the saved config is applied, so settings and on/off states come back
+function CM.LoadAll()
+	if not ui.CanFS then return end
+	for _, nm in ipairs(CM.List()) do
+		local ok, src = pcall(readfile, CM.Path(nm))
+		if ok and type(src) == "string" then
+			local pending, err = CM.Compile(src, nm)
+			if pending then err = CM.Check(pending, nm) end
+			if pending and not err then
+				local good, e = pcall(CM.Register, pending, nm)
+				if not good then report(nm, "load", e) end
+			else
+				report(nm, "load", err)
+			end
+		end
+	end
+end
+end
+
+----------------------------------------------------------------------
 -- MOVEMENT
 ----------------------------------------------------------------------
 Module{ Name = "Speed", Category = "Movement", Desc = "Run faster than normal. Pick WalkSpeed for the simplest option, or CFrame / Velocity to push your character along manually.",
@@ -688,9 +944,84 @@ end
 
 local CAS = game:GetService("ContextActionService")
 do
--- every separate physics assembly that makes up the vehicle (body, wheels, suspension), found by
--- walking welds and constraints outwards from the seat. anchored things and characters are left out.
-local function VFlyParts(root)
+local function VFlyClear(m)
+	for _, k in ipairs({ "_lv", "_ao", "_att" }) do
+		if m[k] then m[k]:Destroy(); m[k] = nil end
+	end
+	m._root, m._seat = nil, nil
+	CAS:UnbindAction("ZenithVFlySink")
+end
+local function VFlyBuild(m, root, seat)
+	VFlyClear(m)
+	m._root, m._seat = root, seat
+	-- steer by the seat's orientation, whatever way the vehicle's main part happens to face
+	m._rel = root.CFrame.Rotation:Inverse() * seat.CFrame.Rotation
+	local l = seat.CFrame.LookVector
+	m._yaw = math.atan2(-l.X, -l.Z)
+	m._vel = root.AssemblyLinearVelocity
+	m._att = New("Attachment", { Name = "ZenithVFly" }, root)
+	m._lv = New("LinearVelocity", { Attachment0 = m._att, RelativeTo = Enum.ActuatorRelativeTo.World, VelocityConstraintMode = Enum.VelocityConstraintMode.Vector, MaxForce = math.huge, VectorVelocity = Vector3.zero }, root)
+	m._ao = New("AlignOrientation", { Attachment0 = m._att, Mode = Enum.OrientationAlignmentMode.OneAttachment, RigidityEnabled = false, MaxTorque = math.huge, Responsiveness = 20, CFrame = CFrame.fromOrientation(0, m._yaw, 0) * m._rel:Inverse() }, root)
+	-- Space is our "up" key here, so stop it from also making you jump out of the seat
+	CAS:BindActionAtPriority("ZenithVFlySink", function() return Enum.ContextActionResult.Sink end, false, Enum.ContextActionPriority.High.Value, Enum.KeyCode.Space)
+end
+
+Module{ Name = "VehicleFly", Category = "Movement", Desc = "Fly the seat or vehicle you are sitting in with WASD, Space to go up and Shift or Ctrl to go down. On mobile use the stick and the UP and DOWN buttons.",
+	Settings = {
+		Slider("Speed", 5, 500, 1, 90, "Horizontal flight speed."),
+		Slider("Vertical", 5, 300, 1, 60, "Up and down speed."),
+		Slider("Smoothing", 1, 30, 1, 8, "How quickly you speed up and slow down. Higher is snappier."),
+		Toggle("Face Camera", true, "Turns the vehicle to face where the camera looks."),
+	},
+	OnEnable = function(m)
+		local h = Hum()
+		if not (h and h.SeatPart) then ui.Notify("Sit in a seat or vehicle to use VehicleFly", false) end
+		if UIS.TouchEnabled then m._tUp, m._tDn = ui.TouchBtn("UP", 1), ui.TouchBtn("DOWN", 0) end
+	end,
+	OnDisable = function(m)
+		ui.DropTouch(m._tUp); ui.DropTouch(m._tDn); m._tUp, m._tDn = nil, nil
+		local root = m._root
+		VFlyClear(m)
+		if root then root.AssemblyLinearVelocity = Vector3.zero; root.AssemblyAngularVelocity = Vector3.zero end
+	end,
+	OnTick = function(m, dt)
+		local h = Hum(); if not h then return end
+		local seat = h.SeatPart
+		local root = seat and seat.AssemblyRootPart
+		if not root or root.Anchored then
+			if m._root then VFlyClear(m) end
+			return
+		end
+		if m._root ~= root or m._seat ~= seat or not m._lv or m._lv.Parent ~= root then
+			VFlyBuild(m, root, seat)
+		end
+		local V = m.Values
+		local cf, dir, vert = Camera.CFrame, Vector3.zero, 0
+		if Down(Enum.KeyCode.W) then dir += cf.LookVector end
+		if Down(Enum.KeyCode.S) then dir -= cf.LookVector end
+		if Down(Enum.KeyCode.D) then dir += cf.RightVector end
+		if Down(Enum.KeyCode.A) then dir -= cf.RightVector end
+		if Down(Enum.KeyCode.Space) then vert += 1 end
+		if (ui.Opt("Shift To Descend") and Down(Enum.KeyCode.LeftShift)) or (ui.Opt("Ctrl To Lower") and Down(Enum.KeyCode.LeftControl)) then vert -= 1 end
+		local mv = ui.MoveVec()
+		dir += cf.RightVector * mv.X + cf.LookVector * mv.Y
+		if m._tUp and m._tUp.held then vert += 1 end
+		if m._tDn and m._tDn.held then vert -= 1 end
+
+		local target = (dir.Magnitude > 0 and dir.Unit * V.Speed or Vector3.zero) + Vector3.new(0, vert * V.Vertical, 0)
+		m._vel = m._vel:Lerp(target, 1 - math.exp(-V.Smoothing * dt))
+
+		local flat = V["Face Camera"] and Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z) or Vector3.new(dir.X, 0, dir.Z)
+		if flat.Magnitude > 0.05 then m._yaw = math.atan2(-flat.X, -flat.Z) end
+		m._ao.CFrame = CFrame.fromOrientation(0, m._yaw, 0) * m._rel:Inverse()
+		m._lv.VectorVelocity = m._vel
+	end }
+end
+
+-- Vehicle Modifier: change how whatever you're sitting in drives. A vehicle is every physics part
+-- joined to your seat; several methods are offered because games build vehicles differently.
+do
+local function parts(root)
 	local seen, queue, roots, got = { [root] = true }, { root }, { root }, { [root] = true }
 	local i = 1
 	while queue[i] and i <= 600 do
@@ -718,109 +1049,156 @@ local function VFlyParts(root)
 	end
 	return roots
 end
-local function VFlyStill(roots)
-	for _, p in ipairs(roots) do
-		if p.Parent then
-			p.AssemblyLinearVelocity = Vector3.zero
-			p.AssemblyAngularVelocity = Vector3.zero
-		end
+-- VehicleSeat numbers are changed for the Seat method and always put back
+local function restoreSeat(m)
+	local s = m._seatWas
+	if s and s.seat.Parent then
+		pcall(function() s.seat.MaxSpeed, s.seat.Torque, s.seat.TurnSpeed = s.speed, s.torque, s.turn end)
 	end
-end
-local function VFlyClear(m)
-	m._root, m._seat, m._parts = nil, nil, nil
-	CAS:UnbindAction("ZenithVFlySink")
-end
-local function VFlyBuild(m, root, seat)
-	VFlyClear(m)
-	m._root, m._seat = root, seat
-	m._parts = VFlyParts(root)
-	-- steer by the seat's orientation, whatever way the vehicle's main part happens to face
-	m._rel = root.CFrame.Rotation:Inverse() * seat.CFrame.Rotation
-	local l = seat.CFrame.LookVector
-	m._yaw = math.atan2(-l.X, -l.Z)
-	m._rot = root.CFrame.Rotation
-	m._pos = root.Position
-	m._vel = Vector3.zero
-	-- Space is our "up" key here, so stop it from also making you jump out of the seat
-	CAS:BindActionAtPriority("ZenithVFlySink", function() return Enum.ContextActionResult.Sink end, false, Enum.ContextActionPriority.High.Value, Enum.KeyCode.Space)
+	m._seatWas = nil
 end
 
-Module{ Name = "VehicleFly", Category = "Movement", Desc = "Fly the seat or vehicle you are sitting in with WASD, Space to go up and Shift or Ctrl to go down. On mobile use the stick and the UP and DOWN buttons.",
+Module{ Name = "Vehicle Modifier", Category = "Movement", Desc = "Changes how any vehicle you sit in drives: top speed, acceleration, steering, no falling, staying upright, brake, boost and jump. If one method does nothing in a game, try another.",
 	Settings = {
-		Slider("Speed", 5, 500, 1, 90, "Horizontal flight speed."),
-		Slider("Vertical", 5, 300, 1, 60, "Up and down speed."),
-		Slider("Smoothing", 1, 30, 1, 8, "How quickly you speed up and slow down. Higher is snappier."),
-		Toggle("Face Camera", true, "Turns the vehicle to face where the camera looks."),
+		Mode("Method", { "Auto", "Velocity", "CFrame", "Seat Stats" }, "Auto", "Auto uses Velocity and also raises the seat's own numbers. Velocity pushes the vehicle with physics. CFrame moves it directly, for vehicles that ignore physics. Seat Stats only edits a VehicleSeat.", true),
+		Slider("Top Speed", 10, 600, 5, 120, "How fast it goes holding W."),
+		Slider("Acceleration", 1, 30, 1, 6, "How quickly it reaches that speed."),
+		Slider("Turn Speed", 1, 10, 0.5, 2.5, "How fast it steers with A and D."),
+		Slider("Torque", 1, 100, 1, 10, "Seat Stats and Auto only: multiplies the seat's torque."),
+		Toggle("No Fall", false, "Holds the vehicle up so it can drive off ledges and across gaps. Q lowers it, E raises it."),
+		Toggle("Stay Upright", true, "Stops the vehicle from rolling over."),
+		Toggle("Grip", true, "Cuts sideways sliding."),
+		Slider("Boost", 1, 5, 0.25, 2, "Speed multiplier while the boost key is held."),
+		Slider("Jump Power", 20, 300, 5, 80, "Upward push from the jump key."),
+		ui.Key("Boost Key", "LeftShift", "Hold for more speed."),
+		ui.Key("Brake Key", "X", "Hold to stop dead."),
+		ui.Key("Jump Key", "V", "Hops the vehicle."),
 	},
 	OnEnable = function(m)
-		m._run = (m._run or 0) + 1
 		local h = Hum()
-		if not (h and h.SeatPart) then ui.Notify("Sit in a seat or vehicle to use VehicleFly", false) end
-		if UIS.TouchEnabled then m._tUp, m._tDn = ui.TouchBtn("UP", 1), ui.TouchBtn("DOWN", 0) end
+		if not (h and h.SeatPart) then ui.Notify("Vehicle Modifier starts working when you sit in something", true) end
+		Hook(m, UIS.InputBegan, function(i, gp)
+			if gp or Typing() or i.KeyCode.Name ~= m.Values["Jump Key"] then return end
+			local s = Hum() and Hum().SeatPart
+			local root = s and s.AssemblyRootPart
+			if not root or root.Anchored then return end
+			for _, p in ipairs(parts(root)) do
+				p.AssemblyLinearVelocity += Vector3.new(0, m.Values["Jump Power"], 0)
+			end
+			m._air = os.clock() + 1.2
+		end)
 	end,
 	OnDisable = function(m)
-		ui.DropTouch(m._tUp); ui.DropTouch(m._tDn); m._tUp, m._tDn = nil, nil
-		local root, parts, pos, rot = m._root, m._parts, m._pos, m._rot
-		VFlyClear(m)
-		if not (root and root.Parent and parts) then return end
-		-- hold the whole vehicle dead still for a moment so no part carries its speed into the others
-		local run, frames = m._run, 0
-		VFlyStill(parts)
-		local c
-		c = RunService.Heartbeat:Connect(function()
-			frames += 1
-			if frames > 15 or m._run ~= run or not root.Parent then c:Disconnect() return end
-			local delta = (CFrame.new(pos) * rot) * root.CFrame:Inverse()
-			for _, p in ipairs(parts) do
-				if p ~= root and p.Parent then p.CFrame = delta * p.CFrame end
-			end
-			root.CFrame = CFrame.new(pos) * rot
-			VFlyStill(parts)
-		end)
+		restoreSeat(m)
+		m._seat, m._parts, m._y = nil, nil, nil
 	end,
 	OnTick = function(m, dt)
 		local h = Hum(); if not h then return end
 		local seat = h.SeatPart
 		local root = seat and seat.AssemblyRootPart
 		if not root or root.Anchored then
-			if m._root then VFlyClear(m) end
+			if m._seat then restoreSeat(m); m._seat, m._parts, m._y = nil, nil, nil end
 			return
 		end
-		if m._root ~= root or m._seat ~= seat then VFlyBuild(m, root, seat) end
-		local V = m.Values
-		local cf, dir, vert = Camera.CFrame, Vector3.zero, 0
-		if Down(Enum.KeyCode.W) then dir += cf.LookVector end
-		if Down(Enum.KeyCode.S) then dir -= cf.LookVector end
-		if Down(Enum.KeyCode.D) then dir += cf.RightVector end
-		if Down(Enum.KeyCode.A) then dir -= cf.RightVector end
-		if Down(Enum.KeyCode.Space) then vert += 1 end
-		if (ui.Opt("Shift To Descend") and Down(Enum.KeyCode.LeftShift)) or (ui.Opt("Ctrl To Lower") and Down(Enum.KeyCode.LeftControl)) then vert -= 1 end
+		if m._seat ~= seat then
+			restoreSeat(m)
+			m._seat, m._parts, m._y = seat, parts(root), nil
+		end
+		local V, method = m.Values, m.Values.Method
+		local function held(name)
+			local ok, k = pcall(function() return Enum.KeyCode[V[name]] end)
+			return ok and Down(k)
+		end
+		local boost = held("Boost Key") and V.Boost or 1
+		local top = V["Top Speed"] * boost
+
+		if (method == "Auto" or method == "Seat Stats") and seat:IsA("VehicleSeat") then
+			if not m._seatWas then m._seatWas = { seat = seat, speed = seat.MaxSpeed, torque = seat.Torque, turn = seat.TurnSpeed } end
+			pcall(function()
+				seat.MaxSpeed = top
+				seat.Torque = m._seatWas.torque * V.Torque
+				seat.TurnSpeed = m._seatWas.turn * math.max(1, V["Turn Speed"] / 2.5)
+			end)
+		elseif m._seatWas then
+			restoreSeat(m)
+		end
+		if method == "Seat Stats" then
+			if not seat:IsA("VehicleSeat") and not m._warned then m._warned = true; ui.Notify("That seat has no stats to edit; try Velocity or CFrame", false) end
+		end
+
+		local drive, steer = 0, 0
+		if not Typing() then
+			if Down(Enum.KeyCode.W) then drive += 1 end
+			if Down(Enum.KeyCode.S) then drive -= 1 end
+			if Down(Enum.KeyCode.D) then steer -= 1 end
+			if Down(Enum.KeyCode.A) then steer += 1 end
+		end
 		local mv = ui.MoveVec()
-		dir += cf.RightVector * mv.X + cf.LookVector * mv.Y
-		if m._tUp and m._tUp.held then vert += 1 end
-		if m._tDn and m._tDn.held then vert -= 1 end
+		if drive == 0 and math.abs(mv.Y) > 0.2 then drive = math.sign(mv.Y) end
+		if steer == 0 and math.abs(mv.X) > 0.2 then steer = -math.sign(mv.X) end
 
-		local target = (dir.Magnitude > 0 and dir.Unit * V.Speed or Vector3.zero) + Vector3.new(0, vert * V.Vertical, 0)
-		m._vel = m._vel:Lerp(target, 1 - math.exp(-V.Smoothing * dt))
+		local flat = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
+		if flat.Magnitude < 0.05 then return end
+		local fwd = flat.Unit
+		local right = fwd:Cross(Vector3.yAxis)
+		local vel = root.AssemblyLinearVelocity
+		local forward, side = vel:Dot(fwd), vel:Dot(right)
+		if held("Brake Key") then
+			forward, side, drive = 0, 0, 0
+		elseif drive ~= 0 then
+			forward += (drive * top - forward) * (1 - math.exp(-V.Acceleration / 4 * dt))
+		end
+		if V.Grip then side *= math.exp(-8 * dt) end
 
-		local flat = V["Face Camera"] and Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z) or Vector3.new(dir.X, 0, dir.Z)
-		if flat.Magnitude > 0.05 then m._yaw = math.atan2(-flat.X, -flat.Z) end
-		m._rot = m._rot:Lerp(CFrame.fromOrientation(0, m._yaw, 0) * m._rel:Inverse(), 1 - math.exp(-8 * dt))
+		-- height: No Fall keeps a level that Q and E move
+		local rise = vel.Y
+		if V["No Fall"] and os.clock() > (m._air or 0) then
+			m._y = m._y or root.Position.Y
+			if Down(Enum.KeyCode.E) and not Typing() then m._y += 30 * dt end
+			if Down(Enum.KeyCode.Q) and not Typing() then m._y -= 30 * dt end
+			rise = math.clamp((m._y - root.Position.Y) * 6, -40, 40)
+		else
+			m._y = nil
+		end
 
-		-- move the vehicle ourselves, every piece by the same amount, so nothing can lag behind or fight it
-		m._pos += m._vel * dt
-		local want = CFrame.new(m._pos) * m._rot
-		local delta = want * root.CFrame:Inverse()
-		for _, p in ipairs(m._parts) do
-			if p ~= root and p.Parent then
-				p.CFrame = delta * p.CFrame
-				p.AssemblyLinearVelocity = m._vel
-				p.AssemblyAngularVelocity = Vector3.zero
+		local turn = steer * V["Turn Speed"]
+		-- reversing steers the other way, like a car
+		if forward < -1 then turn = -turn end
+
+		if method == "CFrame" then
+			if drive == 0 and steer == 0 and not held("Brake Key") and not V["No Fall"] then return end
+			local pivot = root.Position
+			local yaw = (math.abs(forward) > 1 or steer ~= 0) and turn * dt or 0
+			local shift = fwd * forward * dt + Vector3.new(0, V["No Fall"] and rise * dt or 0, 0)
+			local delta = CFrame.new(pivot + shift) * CFrame.Angles(0, yaw, 0) * CFrame.new(-pivot)
+			for _, p in ipairs(m._parts) do
+				if p.Parent then
+					p.CFrame = delta * p.CFrame
+					p.AssemblyLinearVelocity = fwd * forward + Vector3.new(0, V["No Fall"] and 0 or vel.Y, 0)
+				end
+			end
+		elseif method ~= "Seat Stats" then
+			-- only take over while there's something to do, so the vehicle still behaves on its own
+			local act = drive ~= 0 or held("Brake Key") or V["No Fall"] or (V.Grip and math.abs(side) > 1)
+			if act then
+				local want = fwd * forward + right * side + Vector3.new(0, rise, 0)
+				local change = want - vel
+				for _, p in ipairs(m._parts) do
+					if p.Parent then p.AssemblyLinearVelocity += change end
+				end
+			end
+			if steer ~= 0 and math.abs(forward) > 1 then
+				local a = root.AssemblyAngularVelocity
+				root.AssemblyAngularVelocity = Vector3.new(a.X, turn, a.Z)
 			end
 		end
-		root.CFrame = want
-		root.AssemblyLinearVelocity = m._vel
-		root.AssemblyAngularVelocity = Vector3.zero
+		if V["Stay Upright"] then
+			local up = root.CFrame.UpVector
+			local a = root.AssemblyAngularVelocity
+			local fix = up:Cross(Vector3.yAxis) * 6
+			-- only the roll and pitch are corrected; yaw stays yours
+			if up.Y < 0.94 then root.AssemblyAngularVelocity = Vector3.new(fix.X, a.Y, fix.Z) end
+		end
 	end }
 end
 
@@ -1585,56 +1963,41 @@ Module{ Name = "Blink", Category = "Player", Desc = "Pauses what the server sees
 -- place the huge number is ever read from is Roblox's own contact solver, resolving the collision with
 -- whoever touched you. You never see or feel it, on foot, jumping, or otherwise, because it never survives
 -- long enough to move you.
-Module{ Name = "Fling", Category = "Player", Desc = "While it is on, anyone who touches you gets flung away. You move and look completely normal, even while walking or jumping.",
-	Settings = { Slider("Power", 1000, 100000, 1000, 10000, "How hard people are launched. Higher flings farther but is harder on your own connection.") },
+-- Heartbeat: give your root a huge velocity, which is what gets sent to everyone else.
+-- Before your own physics runs again, put the real velocity back. You never move from it; anyone
+-- you're touching sees a very fast body hit them.
+Module{ Name = "Fling", Category = "Player", Desc = "While it is on, walking into someone flings them. You move and jump normally. It only works in games where players can collide with each other.",
+	Settings = {
+		Slider("Power", 1000, 100000, 1000, 10000, "How hard people are launched."),
+		Slider("Range", 4, 20, 1, 9, "It only does anything while someone is this close to you."),
+	},
 	OnEnable = function(m)
-		m._until, m._dir, m._last, m._home = 0, Vector3.new(0, 1, 0), {}, nil
-		local function hook()
-			local r = Root(); if not r then return end
-			Hook(m, r.Touched, function(hit)
-				if not hit or not hit.Parent then return end
-				local char = hit:FindFirstAncestorOfClass("Model")
-				if not char or char == LP.Character then return end
-				local hum = char:FindFirstChildOfClass("Humanoid")
-				if not hum then return end
-				local now = os.clock()
-				if m._last[char] and now - m._last[char] < 0.4 then return end
-				m._last[char] = now
-				local rr = Root(); if not rr then return end
-				local dir = rr.Position - hit.Position
-				if dir.Magnitude < 0.01 then dir = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5) end
-				m._dir = dir.Unit
-				-- the exact moment the burst starts is the one true, unflung position - opening a
-				-- command bar or a menu mid-burst can hitch the game for a frame or two, which is
-				-- enough for the velocity spike to briefly move you for real before it gets zeroed;
-				-- snapping back to this every frame below catches that no matter how bad the hitch is
-				m._home = rr.CFrame
-				m._until = now + 0.3
-			end)
-		end
-		hook()
-		Hook(m, LP.CharacterAdded, function() task.wait(0.6) hook() end)
-		Hook(m, RunService.Heartbeat, function()
-			if os.clock() >= m._until then return end
-			local r = Root(); if r then r.AssemblyLinearVelocity = m._dir * m.Values.Power + Vector3.new(0, m.Values.Power * 0.6, 0) end
-		end)
-		-- put your real velocity AND your real position back before the camera or your own humanoid
-		-- ever sees the spike, however many frames it took to get here
+		local real, part, nudge = nil, nil, 0.1
 		local function restore()
-			if os.clock() >= m._until then return end
-			local r = Root()
-			if r then
-				r.AssemblyLinearVelocity = Vector3.zero
-				if m._home then pcall(function() r.CFrame = m._home end) end
-			end
+			if real and part and part.Parent then part.AssemblyLinearVelocity = real end
+			real = nil
 		end
+		m._restore = restore
+		Hook(m, RunService.Heartbeat, function()
+			local r = Root()
+			if not r or r.Anchored or real or (ui.PL and ui.PL.flinging) then return end
+			local near = false
+			for _, p in ipairs(Players:GetPlayers()) do
+				local tr = p ~= LP and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+				if tr and (tr.Position - r.Position).Magnitude <= m.Values.Range then near = true break end
+			end
+			if not near then return end
+			part, real = r, r.AssemblyLinearVelocity
+			local power = m.Values.Power
+			nudge = -nudge
+			r.AssemblyLinearVelocity = real * power + Vector3.new(0, power + nudge, 0)
+		end)
+		-- RenderStepped is the normal place; Stepped is the safety net for frames that don't render
 		Hook(m, RunService.RenderStepped, restore)
 		Hook(m, RunService.Stepped, restore)
 	end,
 	OnDisable = function(m)
-		m._until = 0
-		local r = Root()
-		if r then r.AssemblyLinearVelocity = Vector3.zero end
+		if m._restore then m._restore(); m._restore = nil end
 	end }
 
 Module{ Name = "AntiFling", Category = "Player", Desc = "Stops other players from flinging you: their bodies stop colliding with yours, and any sudden launch or spin is cancelled.",
@@ -1676,6 +2039,7 @@ Module{ Name = "AntiFling", Category = "Player", Desc = "Stops other players fro
 		-- after physics: undo anything that still got through
 		Hook(m, RunService.Heartbeat, function()
 			local r = Root(); if not r then return end
+			if ui.PL and ui.PL.flinging then return end -- that speed is your own fling
 			local V = m.Values
 			local now = tick()
 			local lin, ang = r.AssemblyLinearVelocity, r.AssemblyAngularVelocity
@@ -3064,7 +3428,7 @@ ui.Alias = {
 	hb = "hitboxexpander", hitbox = "hitboxexpander", jesus = "jesus", waterwalk = "jesus", aw = "airwalk", fc = "freecam",
 	spin = "spinbot", tk = "telekinesis", tkinesis = "telekinesis", hop = "serverhop", shop = "serverhop", ctp = "clicktp", clicktele = "clicktp",
 	autoclick = "autoclicker", clicker = "autoclicker", tbot = "triggerbot", aim = "aimbot", assist = "aimassist", lag = "fakelag",
-	vel = "velocity", mag = "partmagnet", blast = "partblast", fps = "fpsunlocker", unlockfps = "fpsunlocker",
+	vel = "velocity", vmod = "vehiclemodifier", vehiclemod = "vehiclemodifier", mag = "partmagnet", blast = "partblast", fps = "fpsunlocker", unlockfps = "fpsunlocker",
 	perf = "highperformancemode", lowgfx = "highperformancemode", keys = "keystrokes", map = "minimap", zoom = "camdistance",
 	time = "timechanger", wp = "waypoints", lookup = "playerlookup", games = "gameteleporter", gamelist = "gameteleporter",
 	explorer = "zenithexplorer", spy = "remotespy", rspy = "remotespy", remotes = "remotespy", exec = "zenithexecutor", executor = "zenithexecutor",
@@ -3121,34 +3485,104 @@ function ui.FindModule(q)
 	return nil
 end
 
--- a player from part of a name or display name: exact, then the start, then anywhere inside.
--- "me" is you, "random" and "nearest" pick for you.
 ui.CmdHooks = {}
-function ui.FindPlayer(q)
-	q = tostring(q or ""):lower():gsub("^@", "")
-	if q == "" then return nil end
+-- PLAYER SELECTORS. ui.FindPlayers("...") returns every player the text means.
+--   me  all  others  random  random3  nearest  farthest  friends  nonfriends  team  enemies  alive  dead
+--   %teamname, part of a name or display name, several joined with +, and !something to leave people out
+ui.Friend = {}
+function ui.IsFriend(p)
+	if ui.Friend[p.UserId] == nil then
+		local ok, yes = pcall(LP.IsFriendsWith, LP, p.UserId)
+		if not ok then return false end
+		ui.Friend[p.UserId] = yes == true
+	end
+	return ui.Friend[p.UserId]
+end
+local function selectOne(q)
+	local all = Players:GetPlayers()
 	local others = {}
-	for _, p in ipairs(Players:GetPlayers()) do if p ~= LP then others[#others + 1] = p end end
-	if q == "me" or q == "self" or q == LP.Name:lower() then return LP end
-	if q == "random" then return others[math.random(1, math.max(1, #others))] end
-	if q == "nearest" or q == "closest" then
-		local r, best, bd = Root(), nil, math.huge
+	for _, p in ipairs(all) do if p ~= LP then others[#others + 1] = p end end
+	local function where(fn)
+		local out = {}
+		for _, p in ipairs(others) do if fn(p) then out[#out + 1] = p end end
+		return out
+	end
+	local function alive(p)
+		local h = p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+		return h ~= nil and h.Health > 0
+	end
+	local function byDistance(far)
+		local r, list = Root(), {}
+		if not r then return {} end
 		for _, p in ipairs(others) do
 			local tr = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-			if tr and r and (tr.Position - r.Position).Magnitude < bd then best, bd = p, (tr.Position - r.Position).Magnitude end
+			if tr then list[#list + 1] = { p, (tr.Position - r.Position).Magnitude } end
 		end
-		return best
+		table.sort(list, function(a, b) if far then return a[2] > b[2] end return a[2] < b[2] end)
+		return list[1] and { list[1][1] } or {}
 	end
+
+	if q == "me" or q == "self" then return { LP } end
+	if q == "all" or q == "everyone" then return all end
+	if q == "others" then return others end
+	local count = q:match("^random(%d*)$")
+	if count then
+		local pool, out = table.clone(others), {}
+		for _ = 1, math.min(tonumber(count) or 1, #pool) do out[#out + 1] = table.remove(pool, math.random(1, #pool)) end
+		return out
+	end
+	if q == "nearest" or q == "closest" then return byDistance(false) end
+	if q == "farthest" or q == "furthest" then return byDistance(true) end
+	if q == "friends" then return where(ui.IsFriend) end
+	if q == "nonfriends" then return where(function(p) return not ui.IsFriend(p) end) end
+	if q == "team" then return where(function(p) return LP.Team ~= nil and p.Team == LP.Team end) end
+	if q == "enemies" or q == "nonteam" then return where(function(p) return LP.Team == nil or p.Team ~= LP.Team end) end
+	if q == "alive" then return where(alive) end
+	if q == "dead" then return where(function(p) return not alive(p) end) end
+	if q:sub(1, 1) == "%" then
+		local t = q:sub(2)
+		if t == "" then return {} end
+		return where(function(p) return p.Team ~= nil and p.Team.Name:lower():sub(1, #t) == t end)
+	end
+
+	-- a name: exact, then the start, then anywhere inside
 	local squash = q:gsub("[%s_%-]", "")
 	local start, inside
-	for _, p in ipairs(others) do
+	for _, p in ipairs(all) do
 		local n, d = p.Name:lower(), p.DisplayName:lower()
-		if n == q or d == q then return p end
-		if not start and (n:sub(1, #q) == q or d:sub(1, #q) == q) then start = p end
-		if not inside and (n:find(squash, 1, true) or d:find(squash, 1, true) or n:find(q, 1, true) or d:find(q, 1, true)) then inside = p end
+		if n == q or d == q then return { p } end
+		if p ~= LP then
+			if not start and (n:sub(1, #q) == q or d:sub(1, #q) == q) then start = p end
+			if not inside and (n:find(q, 1, true) or d:find(q, 1, true) or (squash ~= "" and (n:gsub("[%s_%-]", ""):find(squash, 1, true) or d:gsub("[%s_%-]", ""):find(squash, 1, true)))) then inside = p end
+		end
 	end
-	return start or inside
+	local hit = start or inside
+	return hit and { hit } or {}
 end
+function ui.FindPlayers(q)
+	q = tostring(q or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+	local out, seen, without, anyAdd = {}, {}, {}, false
+	for piece in q:gmatch("[^%+]+") do
+		local leave = piece:sub(1, 1) == "!"
+		piece = piece:gsub("^!", ""):gsub("^@", "")
+		if piece ~= "" then
+			if leave then
+				for _, p in ipairs(selectOne(piece)) do without[p] = true end
+			else
+				anyAdd = true
+				for _, p in ipairs(selectOne(piece)) do
+					if not seen[p] then seen[p] = true; out[#out + 1] = p end
+				end
+			end
+		end
+	end
+	-- "!bob" on its own means everyone else but bob
+	if not anyAdd and next(without) then out = selectOne("others") end
+	local kept = {}
+	for _, p in ipairs(out) do if not without[p] then kept[#kept + 1] = p end end
+	return kept
+end
+function ui.FindPlayer(q) return ui.FindPlayers(q)[1] end
 
 -- sets one setting of one module from text. Returns ok, message
 function ui.SetSetting(m, sname, raw)
@@ -3258,6 +3692,8 @@ Cmd("unfling", "unfling", "Stops all flinging.", function()
 	local PL = ui.PL
 	if PL then
 		PL.stickyFling = nil
+		PL.abort = true
+		PL.queueRun = (PL.queueRun or 0) + 1
 		if PL.win and PL.sel and PL.acts and PL.acts.Parent then Safe(PL.Actions, PL.sel) end
 	end
 	Say("Stopped flinging")
@@ -3344,7 +3780,9 @@ Cmd("cmds help commands", "cmds", "Lists the built-in commands.", function(a, m)
 	end
 	table.sort(names)
 	local pf = m and m.Values.Prefix or ";"
-	Say("Commands (" .. pf .. "):\n" .. table.concat(names, "\n") .. "\n\nEvery module works as " .. pf .. "name and " .. pf .. "unname, e.g. " .. pf .. "fly, " .. pf .. "unfly, " .. pf .. "speed 40, " .. pf .. "fling bob. Try " .. pf .. "modules.")
+	Say("Commands (" .. pf .. "):\n" .. table.concat(names, "\n") .. "\n\nEvery module works as " .. pf .. "name and " .. pf .. "unname, e.g. " .. pf .. "fly, " .. pf .. "unfly, " .. pf .. "speed 40, " .. pf .. "fling bob. Try " .. pf .. "modules."
+		.. "\nChain with commas: " .. pf .. "fly, speed 40, wait 2, unfly."
+		.. "\nPlayers: me all others random nearest farthest friends nonfriends team enemies alive dead %teamname. Join with + and leave out with !")
 end)
 Cmd("prefix", "prefix <character>", "Changes the command prefix.", function(a, m)
 	local p = tostring(a[1] or ""):sub(1, 3)
@@ -3354,8 +3792,8 @@ Cmd("prefix", "prefix <character>", "Changes the command prefix.", function(a, m
 	Say("Prefix is now " .. p)
 end)
 
--- runs one chat line. Returns true when it was a command
-function ui.RunCommand(text, m)
+-- runs one single command. Returns true when it was one
+function ui.RunOne(text, m)
 	local pf = m.Values.Prefix
 	if type(pf) ~= "string" or pf == "" then pf = ";" end
 	text = tostring(text or ""):gsub("^%s+", "")
@@ -3425,6 +3863,50 @@ function ui.RunCommand(text, m)
 	return true
 end
 
+-- splits "fly, speed 40, wait 2, unfly" on commas. \, keeps a comma as text
+function ui.SplitChain(text)
+	local parts, buf, i = {}, {}, 1
+	local function flush()
+		local seg = table.concat(buf):gsub("^%s+", ""):gsub("%s+$", "")
+		if seg ~= "" then parts[#parts + 1] = seg end
+		table.clear(buf)
+	end
+	while i <= #text do
+		local c = text:sub(i, i)
+		if c == "\\" and text:sub(i + 1, i + 1) == "," then buf[#buf + 1] = ","; i += 1
+		elseif c == "," then flush()
+		else buf[#buf + 1] = c end
+		i += 1
+	end
+	flush()
+	return parts
+end
+
+-- runs one chat line, which may be several commands separated by commas
+function ui.RunCommand(text, m)
+	local pf = m.Values.Prefix
+	if type(pf) ~= "string" or pf == "" then pf = ";" end
+	text = tostring(text or ""):gsub("^%s+", "")
+	if text:lower():sub(1, 3) == "/e " then text = (text:sub(4):gsub("^%s+", "")) end
+	if text:sub(1, #pf) ~= pf then return false end
+	local body = text:sub(#pf + 1)
+	-- the prefix character can itself be a comma, in which case there's no chaining
+	local parts = pf == "," and { body } or ui.SplitChain(body)
+	for k, seg in ipairs(parts) do
+		if seg:sub(1, #pf) == pf then parts[k] = seg:sub(#pf + 1) end
+	end
+	if #parts <= 1 then return ui.RunOne(pf .. (parts[1] or ""), m) end
+	task.spawn(function()
+		for _, seg in ipairs(parts) do
+			local secs = seg:lower():match("^wait%s+([%d%.]+)$")
+			if secs then task.wait(math.min(tonumber(secs) or 0, 600))
+			elseif seg:lower() == "wait" then task.wait(1)
+			else Safe(ui.RunOne, pf .. seg, m) end
+		end
+	end)
+	return true
+end
+
 -- a prefix symbol doubles as a keybind for the command bar below: whichever physical key types
 -- that symbol (ignoring shift, since there's no separate KeyCode for a shifted character) opens it
 local AdminBarKey = {
@@ -3469,16 +3951,22 @@ Module{ Name = "AdminCommands", Category = "Utility", Desc = "Control the client
 			row.MouseEnter:Connect(function() row.BackgroundTransparency = 0.85; row.BackgroundColor3 = C_ROWHOV end)
 			row.MouseLeave:Connect(function() row.BackgroundTransparency = 1 end)
 			row.MouseButton1Click:Connect(function()
-				box.Text = pf() .. text .. " "
+				-- keep the earlier commands of a chain, replace only the one being typed
+				local head = box.Text:match("^(.*,%s*)") or pf()
+				box.Text = head .. text .. " "
 				box.CursorPosition = #box.Text + 1
 				box:CaptureFocus()
 			end)
 		end
 		local function refreshSuggestions()
 			for _, c in ipairs(suggList:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
-			local first = box.Text:match("^(%S*)") or ""
-			local q = CmdKey(first)
-			if q == "" or box.Text:find("%s") then suggList.Visible = false return end
+			local seg = box.Text:match(",%s*([^,]*)$")
+			if not seg then
+				seg = box.Text
+				if seg:sub(1, #pf()) == pf() then seg = seg:sub(#pf() + 1) end
+			end
+			local q = CmdKey(seg)
+			if q == "" or seg:find("%s") then suggList.Visible = false return end
 			local n, seen = 0, {}
 			for _, mm in ipairs(Modules) do
 				if n >= SUGG_N then break end
@@ -4316,7 +4804,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 
 		-- one container per page, all the same size
 		local pages = {}
-		for _, k in ipairs({ "exec", "console", "hub", "snip", "set" }) do
+		for _, k in ipairs({ "exec", "console", "hub", "snip", "mods", "set" }) do
 			pages[k] = New("Frame", { Name = k, Position = UDim2.fromOffset(CX, CONT_Y), Size = UDim2.fromOffset(CW, CH), BackgroundTransparency = 1, Visible = false }, win)
 		end
 		local setPage
@@ -4739,6 +5227,8 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			pcall(function()
 				if not isfile(TABFILE) then return end
 				local d = HttpService:JSONDecode(readfile(TABFILE))
+				if type(d.mod) == "string" then m._modDoc = d.mod end
+				if type(d.modFile) == "string" then m._modFile = d.modFile end
 				local kept = {}
 				for _, t in ipairs(d.tabs) do
 					if type(t.name) == "string" and type(t.text) == "string" and #kept < 8 then
@@ -4757,10 +5247,11 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		end
 		local cur = m._cur or 1
 		local renderTabs
+		local inMods = false -- the editor is showing the custom module document
 		local function persist()
+			if inMods then m._modDoc = box.Text else tabs[cur].text = box.Text end
 			if not ui.CanFS then return end
-			tabs[cur].text = box.Text
-			pcall(function() ui.WriteFile(TABFILE, HttpService:JSONEncode({ tabs = tabs, cur = cur, count = m._count })) end)
+			pcall(function() ui.WriteFile(TABFILE, HttpService:JSONEncode({ tabs = tabs, cur = cur, count = m._count, mod = m._modDoc, modFile = m._modFile })) end)
 		end
 		local function loadTab(i)
 			cur, m._cur = i, i
@@ -5213,7 +5704,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		-- ================================================================================================
 		-- snippets: small pieces of code to drop into the editor. $ marks where the cursor ends up
 		-- ================================================================================================
-		local fillSnips
+		local fillSnips, fillMods
 		do
 			local pgN = pages.snip
 			local SNIPDIR = ui.Dir .. "/Snippets"
@@ -5230,6 +5721,22 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 				{ "InputBegan", 'game:GetService("UserInputService").InputBegan:Connect(function(input, gp)\n    if gp then return end\n    $\nend)' },
 				{ "Touched", '$.Touched:Connect(function(hit)\n    \nend)' },
 				{ "Teleport to", 'game.Players.LocalPlayer.Character:PivotTo(CFrame.new($))' },
+				{ "Print my position", 'local root = game.Players.LocalPlayer.Character.HumanoidRootPart\nprint(root.Position)$' },
+				{ "Copy my position", 'setclipboard(tostring(game.Players.LocalPlayer.Character.HumanoidRootPart.Position))$' },
+				{ "List players", 'for _, p in ipairs(game.Players:GetPlayers()) do\n    print(p.Name, p.DisplayName, p.UserId)$\nend' },
+				{ "List all remotes", 'for _, d in ipairs(game:GetDescendants()) do\n    if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then\n        print(d.ClassName, d:GetFullName())\n    end\nend$' },
+				{ "Find by name", 'for _, d in ipairs(workspace:GetDescendants()) do\n    if d.Name:lower():find("$") then\n        print(d:GetFullName())\n    end\nend' },
+				{ "Fire all prompts", 'for _, d in ipairs(workspace:GetDescendants()) do\n    if d:IsA("ProximityPrompt") then\n        fireproximityprompt(d)\n    end\nend$' },
+				{ "Click all detectors", 'for _, d in ipairs(workspace:GetDescendants()) do\n    if d:IsA("ClickDetector") then\n        fireclickdetector(d)\n    end\nend$' },
+				{ "Get all tools", 'local me = game.Players.LocalPlayer\nfor _, t in ipairs(workspace:GetDescendants()) do\n    if t:IsA("Tool") and t:FindFirstChild("Handle") then\n        firetouchinterest(me.Character.HumanoidRootPart, t.Handle, 0)\n        firetouchinterest(me.Character.HumanoidRootPart, t.Handle, 1)\n    end\nend$' },
+				{ "Equip all tools", 'local me = game.Players.LocalPlayer\nfor _, t in ipairs(me.Backpack:GetChildren()) do\n    t.Parent = me.Character\nend$' },
+				{ "Remote fire", 'game:GetService("ReplicatedStorage").$:FireServer()' },
+				{ "Remote invoke", 'local result = game:GetService("ReplicatedStorage").$:InvokeServer()\nprint(result)' },
+				{ "Highlight part", 'local h = Instance.new("Highlight")\nh.Adornee = $\nh.Parent = workspace.CurrentCamera' },
+				{ "Loop with stop key", 'local running = true\ngame:GetService("UserInputService").InputBegan:Connect(function(i, gp)\n    if not gp and i.KeyCode == Enum.KeyCode.End then running = false end\nend)\nwhile running do\n    $\n    task.wait()\nend' },
+				{ "Tween to", 'local root = game.Players.LocalPlayer.Character.HumanoidRootPart\ngame:GetService("TweenService"):Create(root, TweenInfo.new(2), { CFrame = CFrame.new($) }):Play()' },
+				{ "Respawn here", 'local me = game.Players.LocalPlayer\nlocal cf = me.Character.HumanoidRootPart.CFrame\nme.Character.Humanoid.Health = 0\nme.CharacterAdded:Wait():WaitForChild("HumanoidRootPart").CFrame = cf$' },
+				{ "Sound by id", 'local s = Instance.new("Sound", game:GetService("SoundService"))\ns.SoundId = "rbxassetid://$"\ns:Play()' },
 			}
 			local LW = 180
 			local list = New("ScrollingFrame", { Size = UDim2.fromOffset(LW, CH), BackgroundColor3 = K.panel, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, pgN)
@@ -5331,6 +5838,202 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		end
 
 		-- ================================================================================================
+		-- custom modules page: its own document in the same editor, templates, and what's installed
+		-- ================================================================================================
+		do
+			local pgM = pages.mods
+			local CM = ui.CM
+			local TEMPLATES = {
+				{ "Toggle module", [==[-- A module that is on or off. Press Install and it appears in the menu.
+local M = Zenith:CreateModule({
+    Name = "Super Jump",
+    Category = "Movement",   -- an existing tab, or any new name to make one
+    Description = "Jumps much higher.",
+    Type = "Toggle",         -- "Toggle", "Hold" or "Action"
+    Keybind = "G",           -- optional
+})
+
+M:CreateSlider({ Name = "Power", Range = { 50, 300 }, Increment = 5, CurrentValue = 120 })
+
+local old
+M.OnEnable = function()
+    local hum = Zenith:GetHumanoid()
+    if hum then old = hum.JumpPower end
+end
+
+-- runs every frame while the module is on
+M.OnTick = function()
+    local hum = Zenith:GetHumanoid()
+    if hum then
+        hum.UseJumpPower = true
+        hum.JumpPower = M:Get("Power")
+    end
+end
+
+M.OnDisable = function()
+    local hum = Zenith:GetHumanoid()
+    if hum and old then hum.JumpPower = old end
+end
+]==] },
+				{ "Hold key", [==[-- Only on while the key is held down.
+local M = Zenith:CreateModule({
+    Name = "Hover",
+    Category = "My Modules",
+    Description = "Hold the key to hang in the air.",
+    Type = "Hold",
+    Keybind = "V",
+})
+
+M.OnTick = function()
+    local root = Zenith:GetRoot()
+    if root then
+        local v = root.AssemblyLinearVelocity
+        root.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
+    end
+end
+]==] },
+				{ "Action button", [==[-- Runs once each time you click it or press its key.
+local M = Zenith:CreateModule({
+    Name = "Hop Forward",
+    Category = "My Modules",
+    Description = "Moves you forward.",
+    Type = "Action",
+    Keybind = "H",
+    Callback = function()
+        local root = Zenith:GetRoot()
+        if root then
+            root.CFrame += root.CFrame.LookVector * 15
+        end
+    end,
+})
+]==] },
+				{ "All controls", [==[-- Every control the menu can show.
+local M = Zenith:CreateModule({ Name = "Control Demo", Category = "My Modules", Type = "Toggle" })
+
+M:CreateSection("Numbers and switches")
+M:CreateSlider({ Name = "Amount", Range = { 0, 10 }, Increment = 1, CurrentValue = 3,
+    Callback = function(v) print("Amount is now", v) end })
+M:CreateToggle({ Name = "Loud", CurrentValue = false })
+M:CreateDropdown({ Name = "Style", Options = { "One", "Two", "Three" }, CurrentOption = "One" })
+M:CreateColorPicker({ Name = "Color", Color = Color3.fromRGB(120, 90, 255) })
+M:CreateInput({ Name = "Message", PlaceholderText = "type here", CurrentValue = "hi" })
+M:CreateKeybind({ Name = "Say Key", CurrentKeybind = "J",
+    Callback = function() Zenith:Notify(M:Get("Message")) end })
+M:CreateButton({ Name = "Say it now",
+    Callback = function() Zenith:Notify(M:Get("Message")) end })
+
+M.OnEnable = function()
+    -- connections made here are removed by themselves when the module turns off
+    M:Connect(Zenith.Players.PlayerAdded, function(p)
+        if M:Get("Loud") then Zenith:Notify(p.DisplayName .. " joined") end
+    end)
+end
+]==] },
+				{ "Player loop", [==[-- Does something with a chosen player. Selectors work: all, others, friends, nearest...
+local M = Zenith:CreateModule({ Name = "Face Player", Category = "Player", Description = "Turns you toward a player." })
+
+M:CreateInput({ Name = "Who", CurrentValue = "nearest" })
+
+M.OnTick = function()
+    local root = Zenith:GetRoot()
+    local target = Zenith:FindPlayers(M:Get("Who"))[1]
+    local tr = target and target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+    if root and tr then
+        root.CFrame = CFrame.new(root.Position, Vector3.new(tr.Position.X, root.Position.Y, tr.Position.Z))
+    end
+end
+]==] },
+			}
+			m._modDoc = m._modDoc or TEMPLATES[1][2]
+
+			ui.WLabel(pgM, "Write a module, press Install. It is saved and loads every time Zenith starts.", 0, 3, EW, 16, 12, K.dim)
+			local side = New("ScrollingFrame", { Position = UDim2.fromOffset(EW + 8, TOP), Size = UDim2.fromOffset(PANW, EDH), BackgroundColor3 = K.panel, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = K.tab, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y }, pgM)
+			New("UICorner", { CornerRadius = UDim.new(0, 6) }, side)
+			New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, side)
+			New("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, side)
+
+			local function open(text, file)
+				m._modFile = file
+				setText(text, 1)
+				scroll.CanvasPosition = Vector2.zero
+				m._modDoc = text
+				persist()
+				fillMods()
+			end
+			local armed -- the module waiting for a second click on x
+			fillMods = function()
+				for _, c in ipairs(side:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+				local order = 0
+				local function header(text)
+					order += 1
+					New("TextLabel", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, Text = text, Font = FONT_B, TextSize = 11, TextColor3 = K.dim, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = order }, side)
+				end
+				local function item(text, on, cb, w)
+					order += 1
+					local b = New("TextButton", { Size = UDim2.new(1, -(w or 2), 0, 24), BackgroundColor3 = on and K.pick or K.panel, BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. text, Font = FONT, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = order }, side)
+					New("UICorner", { CornerRadius = UDim.new(0, 3) }, b)
+					if not on then hov(b, K.panel, K.btn) end
+					b.MouseButton1Click:Connect(cb)
+					return b
+				end
+				header("INSTALLED")
+				local files = CM.List()
+				-- ones that couldn't be saved still show while this session lasts
+				for nm in pairs(CM.files) do if not table.find(files, nm) then files[#files + 1] = nm end end
+				if #files == 0 then
+					order += 1
+					New("TextLabel", { Size = UDim2.new(1, -4, 0, 34), BackgroundTransparency = 1, Text = "Nothing yet. Pick a template below.", Font = FONT, TextSize = 12, TextColor3 = K.dim, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = order }, side)
+				end
+				for _, nm in ipairs(files) do
+					local label = CM.files[nm] and nm or (nm .. " (error)")
+					local row = item(label, m._modFile == nm, function()
+						local ok, src = pcall(readfile, CM.Path(nm))
+						if ok and type(src) == "string" then open((src:gsub("\r", "")), nm) Status("Editing " .. nm)
+						else Status("Could not read " .. nm, false) end
+					end)
+					local x = New("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -2, 0.5, 0), Size = UDim2.fromOffset(armed == nm and 46 or 20, 20), BackgroundColor3 = K.btn, BorderSizePixel = 0, AutoButtonColor = false, Text = armed == nm and "sure?" or "x", Font = FONT_B, TextSize = 11, TextColor3 = K.bad }, row)
+					New("UICorner", { CornerRadius = UDim.new(0, 4) }, x)
+					x.MouseButton1Click:Connect(function()
+						if armed ~= nm then armed = nm fillMods() return end
+						armed = nil
+						CM.Unload(nm, true)
+						if m._modFile == nm then m._modFile = nil end
+						Status("Removed " .. nm)
+						fillMods()
+					end)
+				end
+				header("TEMPLATES")
+				for _, t in ipairs(TEMPLATES) do
+					item(t[1], false, function() open(t[2], nil) Status("Loaded the " .. t[1] .. " template") end)
+				end
+			end
+
+			local BW3, BY3 = 110, CH - 34
+			button(pgM, "Install", 0, BY3, BW3, 32, function()
+				local src = box.Text
+				m._modDoc = src
+				local ok, msg, file = CM.Install(src, m._modFile)
+				if ok then m._modFile = file end
+				Status(msg, ok)
+				log((ok and "" or "Module not installed: ") .. msg, ok and "info" or "err")
+				persist()
+				fillMods()
+			end, true)
+			button(pgM, "Install as new", BW3 + 8, BY3, BW3, 32, function()
+				local ok, msg, file = CM.Install(box.Text)
+				if ok then m._modFile = file end
+				Status(msg, ok)
+				persist()
+				fillMods()
+			end)
+			button(pgM, "Clear", (BW3 + 8) * 2, BY3, BW3, 32, function() open("", nil) Status("Cleared") end)
+			button(pgM, "Copy", (BW3 + 8) * 3, BY3, BW3, 32, function()
+				if type(setclipboard) == "function" then setclipboard(box.Text) Status("Copied")
+				else Status("This executor has no setclipboard", false) end
+			end)
+		end
+
+		-- ================================================================================================
 		-- settings page
 		-- ================================================================================================
 		local pgS = pages.set
@@ -5409,9 +6112,18 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		-- ================================================================================================
 		-- sidebar and page switching
 		-- ================================================================================================
-		local TITLES = { exec = "Execution", console = "Output", hub = "Script Hub", snip = "Snippets", set = "Settings" }
+		local TITLES = { exec = "Execution", console = "Output", hub = "Script Hub", snip = "Snippets", mods = "Custom Modules", set = "Settings" }
 		local sideBtns = {}
 		setPage = function(p)
+			-- move the editor to the page that's opening, and swap which document it shows
+			if (p == "mods") ~= inMods and (p == "mods" or p == "exec" or inMods) then
+				hidePopup()
+				persist()
+				inMods = p == "mods"
+				edit.Parent = inMods and pages.mods or pages.exec
+				setText(inMods and m._modDoc or tabs[cur].text, 1)
+				scroll.CanvasPosition = Vector2.zero
+			end
 			for k, f in pairs(pages) do f.Visible = k == p end
 			title.Text = TITLES[p]
 			for k, s in pairs(sideBtns) do
@@ -5420,6 +6132,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			end
 			if p == "exec" then fillPanel()
 			elseif p == "snip" then fillSnips()
+			elseif p == "mods" then fillMods()
 			elseif p == "set" then buildSettings()
 			elseif p == "hub" and not hubLoaded then hubLoaded = true; hubGo("", 1)
 			elseif p == "console" then task.defer(function() logScroll.CanvasPosition = Vector2.new(0, 1e6) end) end
@@ -5444,8 +6157,9 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		local function bar(c, x, y, w, h)
 			New("Frame", { Position = UDim2.fromOffset(x * K24, y * K24), Size = UDim2.fromOffset(w * K24, h * K24), BackgroundColor3 = IC, BorderSizePixel = 0 }, c)
 		end
+		local SBH = math.min(60, math.floor((H - HEAD) / 6))
 		local function sideBtn(key, idx, draw)
-			local b = New("TextButton", { Position = UDim2.fromOffset(0, (idx - 1) * 60), Size = UDim2.new(1, 0, 0, 59), BackgroundColor3 = K.side, BorderSizePixel = 0, AutoButtonColor = false, Text = "" }, side)
+			local b = New("TextButton", { Position = UDim2.fromOffset(0, (idx - 1) * SBH), Size = UDim2.new(1, 0, 0, SBH - 1), BackgroundColor3 = K.side, BorderSizePixel = 0, AutoButtonColor = false, Text = "" }, side)
 			New("Frame", { Position = UDim2.new(0, 0, 1, -1), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = K.line, BorderSizePixel = 0 }, b)
 			local barF = acc(New("Frame", { Size = UDim2.new(0, 3, 1, 0), BorderSizePixel = 0, Visible = false }, b), "BackgroundColor3")
 			local c = New("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.52, 0.5), Size = UDim2.fromOffset(30, 30), BackgroundTransparency = 1 }, b)
@@ -5455,7 +6169,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			b.MouseLeave:Connect(function() b.BackgroundColor3 = (m._page == key) and K.main or K.side end)
 			sideBtns[key] = { btn = b, bar = barF }
 		end
-		-- order from the top: Execution, Script Hub, Snippets, Output, Settings
+		-- order from the top: Execution, Script Hub, Snippets, Modules, Output, Settings
 		sideBtn("exec", 1, function(c)   -- paper plane
 			poly(c, { 22, 2, 15, 22, 11, 13, 2, 9 }, true)
 			seg(c, 22 * K24, 2 * K24, 11 * K24, 13 * K24, 2)
@@ -5470,12 +6184,19 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 			seg(c, 8 * K24, 8 * K24, 21 * K24, 19 * K24, 2)
 			seg(c, 8 * K24, 16 * K24, 21 * K24, 5 * K24, 2)
 		end)
-		sideBtn("console", 4, function(c) -- </>
+		sideBtn("mods", 4, function(c)    -- blocks with a plus
+			poly(c, { 3, 3, 10, 3, 10, 10, 3, 10 }, true)
+			poly(c, { 3, 14, 10, 14, 10, 21, 3, 21 }, true)
+			poly(c, { 14, 14, 21, 14, 21, 21, 14, 21 }, true)
+			seg(c, 17.5 * K24, 3 * K24, 17.5 * K24, 11 * K24, 2)
+			seg(c, 13.5 * K24, 7 * K24, 21.5 * K24, 7 * K24, 2)
+		end)
+		sideBtn("console", 5, function(c) -- </>
 			poly(c, { 16, 18, 22, 12, 16, 6 }, false)
 			poly(c, { 8, 6, 2, 12, 8, 18 }, false)
 			seg(c, 14 * K24, 4 * K24, 10 * K24, 20 * K24, 2)
 		end)
-		sideBtn("set", 5, function(c)    -- sliders
+		sideBtn("set", 6, function(c)    -- sliders
 			for k = 0, 2 do
 				bar(c, 2, 5 + k * 7 - 1, 20, 2)
 				local kx = ({ 15, 6, 12 })[k + 1]
@@ -5510,7 +6231,7 @@ Module{ Name = "Zenith Executor", Category = "Utility", Desc = "A script executo
 		m._restyle("init")
 		setPage(m._page or "exec")
 		setOpen(true)
-		m._getText = function() tabs[cur].text = box.Text; persist() end
+		m._getText = persist
 	end,
 	OnDisable = function(m)
 		if m._getText then m._getText() end
@@ -5640,6 +6361,78 @@ function ui.EX.Destroy()
 	if EX.tab then EX.tab:Destroy(); EX.tab = nil end
 	for _, c in ipairs(EX.conns or {}) do c:Disconnect() end
 	EX.conns, EX.sel = nil, nil
+	if EX.hl then EX.hl:Destroy(); EX.hl = nil end
+	if EX.menu then EX.menu:Destroy(); EX.menu = nil end
+	if EX.viewer then EX.viewer:Destroy(); EX.viewer = nil end
+end
+
+-- outlines the selected thing in the 3D world, through walls
+function ui.EX.Highlight(inst)
+	local EX = ui.EX
+	if EX.hl then EX.hl:Destroy(); EX.hl = nil end
+	if not inst or inst == workspace or not inst.Parent then return end
+	if not (inst:IsA("BasePart") or inst:IsA("Model")) or not inst:IsDescendantOf(workspace) then return end
+	pcall(function()
+		local h = Instance.new("Highlight")
+		h.Name = "ZenithSelection"
+		h.FillColor, h.OutlineColor = Accent(0), WHITE
+		h.FillTransparency = 0.6
+		h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		h.Adornee = inst
+		h.Parent = workspace.CurrentCamera
+		EX.hl = h
+	end)
+end
+
+-- read a script's source: decompiled when the executor can, shown in pages so huge scripts still fit
+function ui.EX.ViewScript(inst, say)
+	local EX = ui.EX
+	local src
+	if inst:IsA("LuaSourceContainer") then
+		if type(decompile) == "function" then
+			local ok, out = pcall(decompile, inst)
+			if ok and type(out) == "string" and out ~= "" then src = out end
+		end
+		if not src then
+			local ok, out = pcall(function() return inst.Source end)
+			if ok and type(out) == "string" and out ~= "" then src = out end
+		end
+	end
+	if not src then
+		say(inst:IsA("LuaSourceContainer") and "Can't read it: the executor has no working decompile, or the script runs on the server" or "That isn't a script", false)
+		return
+	end
+	if EX.viewer then EX.viewer:Destroy(); EX.viewer = nil end
+	local win, W, H = ui.NewWindow("ZenithScriptView", inst.Name, 620, 440, function()
+		if EX.viewer then EX.viewer:Destroy(); EX.viewer = nil end
+	end)
+	EX.viewer = win
+	-- split on line breaks into pages Roblox can actually draw
+	local pages, buf, len = {}, {}, 0
+	for line in (src .. "\n"):gmatch("([^\n]*)\n") do
+		if len + #line > 9000 and #buf > 0 then pages[#pages + 1] = table.concat(buf, "\n"); buf, len = {}, 0 end
+		buf[#buf + 1] = line:sub(1, 9000)
+		len += #line + 1
+	end
+	if #buf > 0 then pages[#pages + 1] = table.concat(buf, "\n") end
+	local sf = New("ScrollingFrame", { Position = UDim2.fromOffset(10, 46), Size = UDim2.fromOffset(W - 20, H - 86), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 5, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.XY }, win)
+	New("UICorner", { CornerRadius = UDim.new(0, 6) }, sf)
+	local text = New("TextBox", { Size = UDim2.fromOffset(0, 0), AutomaticSize = Enum.AutomaticSize.XY, BackgroundTransparency = 1, ClearTextOnFocus = false, TextEditable = false, MultiLine = true, Font = Enum.Font.Code, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "" }, sf)
+	New("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingTop = UDim.new(0, 6) }, text)
+	local at = 1
+	local label = ui.WLabel(win, "", 10, H - 32, 150, 24, 12)
+	local function show(i)
+		at = math.clamp(i, 1, math.max(1, #pages))
+		text.Text = pages[at] or ""
+		sf.CanvasPosition = Vector2.zero
+		label.Text = "Page " .. at .. " of " .. math.max(1, #pages)
+	end
+	ui.WBtn(win, "Prev", W - 278, H - 32, 60, 24, function() show(at - 1) end)
+	ui.WBtn(win, "Next", W - 212, H - 32, 60, 24, function() show(at + 1) end)
+	ui.WBtn(win, "Copy All", W - 146, H - 32, 136, 24, function()
+		if type(setclipboard) == "function" then setclipboard(src); label.Text = "Copied" else label.Text = "No setclipboard" end
+	end)
+	show(1)
 end
 function ui.EX.Build()
 	local EX = ui.EX
@@ -5688,8 +6481,14 @@ function ui.EX.Build()
 	local RH = 20
 
 	-- ---- search + tree ----
-	local box = ui.WBox(win, 10, HEAD + 8, W - 76, 26, "Search by name or class")
-	ui.WBtn(win, "Go", W - 60, HEAD + 8, 50, 26, function() search = box.Text; dirty = true end)
+	local box = ui.WBox(win, 10, HEAD + 8, W - 126, 26, "Search by name or class")
+	ui.WBtn(win, "Go", W - 110, HEAD + 8, 34, 26, function() search = box.Text; dirty = true end)
+	local picking, pickBtn = false, nil
+	local rowMenu
+	pickBtn = ui.WBtn(win, "Pick", W - 70, HEAD + 8, 60, 26, function()
+		picking = not picking
+		pickBtn.Text = picking and "Click..." or "Pick"
+	end)
 	list = New("ScrollingFrame", { Position = UDim2.fromOffset(10, HEAD + 40), Size = UDim2.fromOffset(W - 20, TREE_H), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), ElasticBehavior = Enum.ElasticBehavior.Never }, win)
 	New("UICorner", { CornerRadius = UDim.new(0, 6) }, list)
 
@@ -5767,6 +6566,12 @@ function ui.EX.Build()
 				if os.clock() - (row.lastClick or 0) < 0.35 and node.has then EX.expanded[node.inst] = not EX.expanded[node.inst] or nil; dirty = true end
 				row.lastClick = os.clock()
 			end
+		end)
+		b.MouseButton2Click:Connect(function()
+			if row.node then selectInst(row.node.inst); rowMenu(row.node.inst) end
+		end)
+		b.TouchLongPress:Connect(function(_, state)
+			if state == Enum.UserInputState.Begin and row.node then selectInst(row.node.inst); rowMenu(row.node.inst) end
 		end)
 		pool[n] = row
 		return row
@@ -5965,6 +6770,7 @@ function ui.EX.Build()
 
 	local valueLabels = {}
 	refreshProps = function()
+		ui.EX.Highlight(EX.sel)
 		for _, c in ipairs(props:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
 		table.clear(valueLabels)
 		local inst = EX.sel
@@ -6074,6 +6880,112 @@ function ui.EX.Build()
 		render()
 	end
 
+	-- ---- jumping to something in the tree ----
+	local function reveal(inst)
+		search, box.Text = "", ""
+		local cur = inst.Parent
+		while cur and cur ~= game do EX.expanded[cur] = true; cur = cur.Parent end
+		flatten()
+		selectInst(inst)
+		for i, node in ipairs(flat) do
+			if node.inst == inst then
+				list.CanvasPosition = Vector2.new(0, math.max(0, (i - 1) * RH - list.AbsoluteSize.Y / 2))
+				break
+			end
+		end
+		render()
+	end
+
+	table.insert(EX.conns, UIS.InputBegan:Connect(function(i, gp)
+		local click = i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch
+		if EX.menu and (click or i.UserInputType == Enum.UserInputType.MouseButton2) then
+			local p, at, size = ui.MousePos(i), EX.menu.AbsolutePosition, EX.menu.AbsoluteSize
+			if p.X < at.X or p.Y < at.Y or p.X > at.X + size.X or p.Y > at.Y + size.Y then EX.menu:Destroy(); EX.menu = nil end
+		end
+		if not (picking and click) or gp then return end
+		local cam = workspace.CurrentCamera
+		local screen = i.UserInputType == Enum.UserInputType.Touch and Vector2.new(i.Position.X, i.Position.Y) or UIS:GetMouseLocation()
+		local ray = i.UserInputType == Enum.UserInputType.Touch and cam:ScreenPointToRay(screen.X, screen.Y) or cam:ViewportPointToRay(screen.X, screen.Y)
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { LP.Character }
+		local hit = workspace:Raycast(ray.Origin, ray.Direction * 5000, params)
+		picking = false
+		pickBtn.Text = "Pick"
+		if hit then reveal(hit.Instance) else say("Nothing there", false) end
+	end))
+
+	-- ---- right-click menu ----
+	local function setOpen(inst, open, depth)
+		EX.expanded[inst] = open or nil
+		if depth <= 0 then return end
+		local ok, kids = pcall(inst.GetChildren, inst)
+		if ok then for _, k in ipairs(kids) do setOpen(k, open, depth - 1) end end
+	end
+	rowMenu = function(inst)
+		if EX.menu then EX.menu:Destroy(); EX.menu = nil end
+		local items = {}
+		local function item(label, fn) items[#items + 1] = { label, fn } end
+		local function copy(text, what)
+			if type(setclipboard) == "function" then setclipboard(text); say("Copied the " .. what, true) else say("This executor has no setclipboard", false) end
+		end
+		if inst:IsA("LuaSourceContainer") then item("View script", function() ui.EX.ViewScript(inst, say) end) end
+		item("Copy path", function() copy(ui.PathOf(inst), "path") end)
+		item("Copy name", function() copy(inst.Name, "name") end)
+		item("Rename", function()
+			local tb = New("TextBox", { Position = selName.Position, Size = selName.Size, BackgroundColor3 = C_HEAD, BorderSizePixel = 0, ClearTextOnFocus = false, Font = FONT_B, TextSize = 14, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, Text = inst.Name, ZIndex = 5 }, win)
+			tb:CaptureFocus()
+			tb.FocusLost:Connect(function(enter)
+				if enter and tb.Text ~= "" then
+					local ok = pcall(function() inst.Name = tb.Text end)
+					say(ok and "Renamed" or "Could not rename that", ok)
+					dirty = true; refreshProps()
+				end
+				tb:Destroy()
+			end)
+		end)
+		item("Duplicate", function()
+			local ok, c = pcall(function() local c = inst:Clone(); c.Parent = inst.Parent; return c end)
+			say(ok and c and "Duplicated" or "Could not duplicate that", ok and c ~= nil); dirty = true
+		end)
+		item("Delete", function()
+			local ok = pcall(function() inst:Destroy() end)
+			if ok then EX.sel = nil; refreshProps() end
+			say(ok and "Deleted" or "Could not delete that", ok); dirty = true
+		end)
+		item("Teleport to", function()
+			local r = Root()
+			local ok = pcall(function()
+				local cf = inst:IsA("BasePart") and inst.CFrame or (inst:IsA("Model") and inst:GetPivot())
+				if not cf or not r then error("no") end
+				r.CFrame = cf + Vector3.new(0, 4, 0)
+			end)
+			say(ok and "Teleported" or "That has no position to go to", ok)
+		end)
+		if inst.Parent and inst.Parent ~= game then item("Select parent", function() reveal(inst.Parent) end) end
+		item("Show in tree", function() reveal(inst) end)
+		item("Expand children", function() setOpen(inst, true, 2); dirty = true end)
+		item("Collapse all", function() table.clear(EX.expanded); dirty = true end)
+
+		local MW, IH = 150, 22
+		local height = #items * IH + 8
+		local p = ui.MousePos()
+		local screen = ui.Gui.AbsoluteSize
+		local menu = New("Frame", { Name = "ZenithExplorerMenu", Position = UDim2.fromOffset(math.clamp(p.X - MW, 4, math.max(4, screen.X - MW - 4)), math.clamp(p.Y, 4, math.max(4, screen.Y - height - 4))), Size = UDim2.fromOffset(MW, height), BackgroundColor3 = Color3.fromRGB(13, 13, 19), BorderSizePixel = 0, Active = true, ZIndex = 200 }, ui.Gui)
+		New("UICorner", { CornerRadius = UDim.new(0, 6) }, menu)
+		New("UIStroke", { Color = Accent(0.2), Transparency = 0.4 }, menu)
+		for n, it in ipairs(items) do
+			local b = New("TextButton", { Position = UDim2.fromOffset(4, 4 + (n - 1) * IH), Size = UDim2.fromOffset(MW - 8, IH), BackgroundColor3 = C_ROWHOV, BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. it[1], Font = FONT, TextSize = 13, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 201 }, menu)
+			b.MouseEnter:Connect(function() b.BackgroundTransparency = 0 end)
+			b.MouseLeave:Connect(function() b.BackgroundTransparency = 1 end)
+			b.MouseButton1Click:Connect(function()
+				if EX.menu then EX.menu:Destroy(); EX.menu = nil end
+				it[2]()
+			end)
+		end
+		EX.menu = menu
+	end
+
 	-- ---- loop ----
 	table.insert(EX.conns, RunService.Heartbeat:Connect(function()
 		local now = os.clock()
@@ -6092,7 +7004,7 @@ function ui.EX.Build()
 	flatten(); render()
 	updateReserve()
 end
-Module{ Name = "Zenith Explorer", Category = "Utility", Desc = "A game explorer like Studio's, docked to the right edge. Browse every service and object in the game, search by name or class, and click one to see and edit its properties and attributes. Fire or invoke a selected RemoteEvent, RemoteFunction, BindableEvent or BindableFunction with your own arguments. Copy its path, clone it, delete it or teleport to it.",
+Module{ Name = "Zenith Explorer", Category = "Utility", Desc = "A game explorer like Studio's, docked to the right edge. Browse every service and object in the game, search by name or class, and click one to see and edit its properties and attributes. Fire or invoke a selected RemoteEvent, RemoteFunction, BindableEvent or BindableFunction with your own arguments. Right-click (or long-press) anything for more: view a script, rename, duplicate, delete, teleport, select its parent. Pick selects whatever you click in the world, and the selection is outlined in 3D.",
 	OnEnable = function(m) ui.EX.mod = m; ui.EX.Build() end,
 	OnDisable = function(m) ui.EX.Destroy() end }
 
@@ -6806,6 +7718,286 @@ Module{ Name = "High Performance Mode", Category = "Utility", Desc = "Strips det
 
 -- AntiCheat: watches the other players in your server and warns you when someone looks like they are using exploits.
 -- It only measures how far a player actually moves between checks, since the speed a player reports can be faked.
+----------------------------------------------------------------------
+-- Executor Tester: what this executor is, whether its identity claim holds up, and which UNC
+-- functions really work. Each test calls the function and checks the result, not just that it exists.
+----------------------------------------------------------------------
+ui.XT = {}
+do
+local XT = ui.XT
+local function get(path)
+	local first, rest = path:match("^([^%.]+)%.?(.*)$")
+	local v
+	if type(getgenv) == "function" then pcall(function() v = getgenv()[first] end) end
+	if v == nil then pcall(function() v = getfenv()[first] end) end
+	if v == nil then pcall(function() v = _G[first] end) end
+	for seg in (rest or ""):gmatch("[^%.]+") do
+		local ok, nx = pcall(function() return v[seg] end)
+		v = ok and nx or nil
+	end
+	return v
+end
+local function must(cond, why) if not cond then error(why or "wrong result", 0) end end
+local function fired(signal, fn)
+	local hit = false
+	local c = signal:Connect(function() hit = true end)
+	fn()
+	for _ = 1, 20 do if hit then break end task.wait() end
+	c:Disconnect()
+	return hit
+end
+local function temp(class) local i = Instance.new(class) return i end
+
+-- { group, name, behaviour test (nil = only check it exists) }
+local T = {}
+local function add(group, name, fn) T[#T + 1] = { group = group, name = name, fn = fn } end
+
+add("Environment", "getgenv", function(f) f().__zt = 5 local ok = f().__zt == 5 f().__zt = nil must(ok) end)
+add("Environment", "getrenv", function(f) must(type(f()) == "table" and f().game ~= nil) end)
+add("Environment", "getsenv")
+add("Environment", "getreg", function(f) must(type(f()) == "table") end)
+add("Environment", "getgc", function(f) local mark = { zenith = true } local found = false for _, v in ipairs(f(true)) do if v == mark then found = true break end end must(found, "a live table wasn't in the list") end)
+add("Environment", "filtergc")
+
+add("Closures", "loadstring", function(f) must(f("return 2 + 3")() == 5) end)
+add("Closures", "checkcaller", function(f) must(f() == true) end)
+add("Closures", "islclosure", function(f) must(f(function() end) == true and f(print) == false) end)
+add("Closures", "iscclosure", function(f) must(f(print) == true and f(function() end) == false) end)
+add("Closures", "newcclosure", function(f) local w = f(function() return 7 end) must(w() == 7) local isc = get("iscclosure") if isc then must(isc(w), "result isn't a C closure") end end)
+add("Closures", "clonefunction", function(f) local o = function() return 9 end local c = f(o) must(c ~= o and c() == 9) end)
+add("Closures", "hookfunction", function(f) local o = function() return 1 end local old = f(o, function() return 2 end) must(o() == 2 and old() == 1) end)
+add("Closures", "restorefunction", function(f) local hf = get("hookfunction") must(hf, "needs hookfunction") local o = function() return 1 end hf(o, function() return 2 end) f(o) must(o() == 1) end)
+add("Closures", "isexecutorclosure", function(f) must(f(function() end) == true and f(print) == false) end)
+
+add("Metatables", "getrawmetatable", function(f) local mt = setmetatable({}, { __metatable = "locked", __index = { a = 1 } }) must(type(f(mt)) == "table" and f(mt).__index.a == 1) end)
+add("Metatables", "setrawmetatable", function(f) local t = setmetatable({}, { __metatable = "locked" }) f(t, { __index = function() return 4 end }) must(t.x == 4) end)
+add("Metatables", "setreadonly", function(f) local t = table.freeze({ a = 1 }) f(t, false) t.a = 2 must(t.a == 2) end)
+add("Metatables", "isreadonly", function(f) must(f(table.freeze({})) == true and f({}) == false) end)
+add("Metatables", "hookmetamethod", function(f) local p = newproxy(true) getmetatable(p).__index = function() return 1 end local old = f(p, "__index", function() return 2 end) must(p.x == 2 and old(p, "x") == 1) end)
+add("Metatables", "getnamecallmethod")
+
+add("Debug", "debug.getconstants", function(f) local found = false for _, c in pairs(f(function() return "zenith_const" end)) do if c == "zenith_const" then found = true end end must(found) end)
+add("Debug", "debug.getconstant")
+add("Debug", "debug.setconstant")
+add("Debug", "debug.getupvalues", function(f) local up = "zenith_up" local found = false for _, v in pairs(f(function() return up end)) do if v == "zenith_up" then found = true end end must(found) end)
+add("Debug", "debug.getupvalue", function(f) local up = 33 must(f(function() return up end, 1) == 33) end)
+add("Debug", "debug.setupvalue", function(f) local up = 1 local function g() return up end f(g, 1, 2) must(g() == 2) end)
+add("Debug", "debug.getprotos", function(f) must(#f(function() local function a() end return a end) >= 1) end)
+add("Debug", "debug.getinfo", function(f) must(type(f(print)) == "table") end)
+add("Debug", "debug.getstack")
+
+add("Instances", "gethui", function(f) must(typeof(f()) == "Instance") end)
+add("Instances", "getinstances", function(f) must(#f() > 50) end)
+add("Instances", "getnilinstances", function(f) local p = temp("Part") p.Name = "zenith_nil" local found = false for _, v in ipairs(f()) do if v == p then found = true break end end p:Destroy() must(found, "a nil part wasn't listed") end)
+add("Instances", "getscripts", function(f) must(type(f()) == "table") end)
+add("Instances", "getrunningscripts", function(f) must(type(f()) == "table") end)
+add("Instances", "getloadedmodules", function(f) must(type(f()) == "table") end)
+add("Instances", "getconnections", function(f) local e = temp("BindableEvent") local c = e.Event:Connect(function() end) local n = #f(e.Event) c:Disconnect() must(n >= 1) end)
+add("Instances", "firesignal", function(f) local e = temp("BindableEvent") must(fired(e.Event, function() f(e.Event) end), "the connection never ran") end)
+add("Instances", "getcallbackvalue", function(f) local b = temp("BindableFunction") local fn = function() end b.OnInvoke = fn must(f(b, "OnInvoke") == fn) end)
+add("Instances", "cloneref", function(f) local p = temp("Part") local r = f(p) must(r ~= p and r.ClassName == "Part") end)
+add("Instances", "compareinstances", function(f) local cr = get("cloneref") local p = temp("Part") must(f(p, cr and cr(p) or p) == true) end)
+add("Instances", "gethiddenproperty", function(f) local fire = temp("Fire") local v = f(fire, "size_xml") must(v == 5) end)
+add("Instances", "sethiddenproperty", function(f) local g = get("gethiddenproperty") local fire = temp("Fire") f(fire, "size_xml", 10) must(not g or g(fire, "size_xml") == 10) end)
+add("Instances", "isscriptable", function(f) must(f(temp("Fire"), "size_xml") == false) end)
+add("Instances", "setscriptable")
+add("Instances", "fireclickdetector", function(f) local part = temp("Part") local cd = temp("ClickDetector") cd.Parent = part part.Anchored, part.Transparency, part.CanCollide = true, 1, false part.Parent = workspace local ok = fired(cd.MouseClick, function() f(cd) end) part:Destroy() must(ok, "the click never arrived") end)
+add("Instances", "fireproximityprompt", function(f) local part = temp("Part") part.Anchored, part.Transparency, part.CanCollide = true, 1, false part.CFrame = Root() and Root().CFrame or CFrame.new() local pp = temp("ProximityPrompt") pp.Parent = part part.Parent = workspace task.wait(0.1) local ok = fired(pp.Triggered, function() f(pp) end) part:Destroy() must(ok, "the prompt never triggered") end)
+add("Instances", "firetouchinterest")
+add("Instances", "isnetworkowner")
+
+local DIR = "Zenith/_test"
+local function files() local mk, wf, rf = get("makefolder"), get("writefile"), get("readfile") must(mk and wf and rf, "needs writefile, readfile and makefolder") local isf = get("isfolder") if not isf or not isf("Zenith") then mk("Zenith") end if not isf or not isf(DIR) then mk(DIR) end return wf, rf end
+add("Files", "writefile", function(f) local _, rf = files() f(DIR .. "/a.txt", "abc") must(rf(DIR .. "/a.txt") == "abc") end)
+add("Files", "readfile", function(f) local wf = files() wf(DIR .. "/b.txt", "xyz") must(f(DIR .. "/b.txt") == "xyz") end)
+add("Files", "appendfile", function(f) local wf, rf = files() wf(DIR .. "/c.txt", "1") f(DIR .. "/c.txt", "2") must(rf(DIR .. "/c.txt") == "12") end)
+add("Files", "isfile", function(f) local wf = files() wf(DIR .. "/d.txt", "") must(f(DIR .. "/d.txt") == true and f(DIR .. "/none.txt") == false) end)
+add("Files", "isfolder", function(f) files() must(f(DIR) == true and f(DIR .. "/none") == false) end)
+add("Files", "makefolder", function(f) files() f(DIR .. "/sub") local isf = get("isfolder") must(not isf or isf(DIR .. "/sub")) end)
+add("Files", "listfiles", function(f) local wf = files() wf(DIR .. "/e.txt", "") must(#f(DIR) >= 1) end)
+add("Files", "loadfile", function(f) local wf = files() wf(DIR .. "/f.lua", "return 11") must(f(DIR .. "/f.lua")() == 11) end)
+add("Files", "delfile", function(f) local wf = files() wf(DIR .. "/g.txt", "") f(DIR .. "/g.txt") local isf = get("isfile") must(not isf or not isf(DIR .. "/g.txt")) end)
+add("Files", "delfolder")
+add("Files", "getcustomasset", function(f) local wf = files() wf(DIR .. "/h.txt", "x") must(tostring(f(DIR .. "/h.txt")):find("rbxasset", 1, true)) end)
+
+add("Network", "request", function(f) local r = f({ Url = "https://httpbin.org/user-agent", Method = "GET" }) must(r and (r.StatusCode or r.status_code) == 200, "no 200 reply") end)
+add("Network", "game:HttpGet", function() must(#game:HttpGet("https://httpbin.org/user-agent") > 0) end)
+add("Network", "WebSocket.connect")
+add("Network", "queue_on_teleport")
+
+add("Crypt", "crypt.base64encode", function(f) must(f("zenith") == "emVuaXRo") end)
+add("Crypt", "crypt.base64decode", function(f) must(f("emVuaXRo") == "zenith") end)
+add("Crypt", "crypt.generatekey", function(f) must(type(f()) == "string" and #f() > 8) end)
+add("Crypt", "crypt.generatebytes", function(f) must(type(f(16)) == "string") end)
+add("Crypt", "crypt.encrypt", function(f) local d, g = get("crypt.decrypt"), get("crypt.generatekey") must(d and g, "needs decrypt and generatekey") local k = g() local enc, iv = f("hello", k, nil, "CBC") must(enc ~= "hello" and d(enc, k, iv, "CBC") == "hello") end)
+add("Crypt", "crypt.hash", function(f) must(tostring(f("abc", "md5")):lower() == "900150983cd24fb0d6963f7d28e17f72") end)
+add("Crypt", "lz4compress", function(f) local d = get("lz4decompress") must(d, "needs lz4decompress") local text = string.rep("zenith", 20) must(d(f(text), #text) == text) end)
+
+add("Input", "isrbxactive", function(f) must(type(f()) == "boolean") end)
+for _, n in ipairs({ "mouse1click", "mouse1press", "mouse1release", "mouse2click", "mousemoveabs", "mousemoverel", "mousescroll", "keypress", "keyrelease" }) do add("Input", n) end
+add("Input", "setclipboard")
+
+add("Other", "identifyexecutor", function(f) must(type((f())) == "string") end)
+add("Other", "getthreadidentity", function(f) must(type(f()) == "number") end)
+add("Other", "setthreadidentity")
+add("Other", "setfpscap")
+add("Other", "setfflag")
+add("Other", "getscriptbytecode")
+add("Other", "getscripthash")
+add("Other", "decompile")
+add("Other", "Drawing.new", function(f) local l = f("Line") must(l ~= nil) l.Visible = false l:Remove() end)
+add("Other", "protectgui")
+
+-- what printidentity really prints, and whether the permissions back it up
+local function identity()
+	local out = {}
+	local LogService = game:GetService("LogService")
+	local claimed
+	local c = LogService.MessageOut:Connect(function(msg)
+		local n = tostring(msg):match("[Ii]dentity is (%d+)")
+		if n then claimed = tonumber(n) end
+	end)
+	pcall(function() printidentity() end)
+	for _ = 1, 30 do if claimed then break end task.wait() end
+	c:Disconnect()
+	local fake = {}
+	local isl = get("islclosure")
+	if isl then local ok, lua = pcall(isl, printidentity) if ok and lua then fake[#fake + 1] = "printidentity has been replaced with a Lua function" end end
+	local ok, src = pcall(function() return debug.info(printidentity, "s") end)
+	if ok and src and src ~= "[C]" then fake[#fake + 1] = "printidentity isn't Roblox's own (source: " .. tostring(src) .. ")" end
+	local real
+	local gti = get("getthreadidentity")
+	if gti then pcall(function() real = gti() end) end
+	if claimed and real and claimed ~= real then fake[#fake + 1] = "printidentity says " .. claimed .. " but getthreadidentity says " .. real end
+
+	local function probe(fn) return (pcall(fn)) end
+	local plugin = probe(function() local f = Instance.new("Folder") f.Parent = game:GetService("CoreGui") f:Destroy() end)
+	local roblox1 = probe(function() local _ = game:GetService("GuiService").OpenBrowserWindow end)
+	local roblox2 = probe(function() local _ = game:GetService("MarketplaceService").PerformPurchase end)
+	out[#out + 1] = "printidentity(): " .. (claimed and tostring(claimed) or "printed nothing readable")
+	out[#out + 1] = "getthreadidentity(): " .. (real and tostring(real) or "not available")
+	out[#out + 1] = "Can write to CoreGui (above a normal script): " .. (plugin and "yes" or "no")
+	out[#out + 1] = "Can reach RobloxScript-only members: " .. ((roblox1 and roblox2) and "yes" or (roblox1 or roblox2) and "partly" or "no")
+	local top = claimed or real or 2
+	local verdict
+	if #fake > 0 then verdict = "FAKE: " .. table.concat(fake, "; ")
+	elseif top > 2 and not plugin then verdict = "NOT BACKED UP: it claims identity " .. top .. " but can't even write to CoreGui"
+	elseif top >= 7 and not (roblox1 or roblox2) then verdict = "DOUBTFUL: identity " .. top .. " is claimed but RobloxScript members are refused (some executors block these on purpose)"
+	elseif top > 2 then verdict = "HOLDS UP: the permissions match identity " .. top
+	else verdict = "Normal script permissions (identity " .. top .. ")" end
+	out[#out + 1] = "Verdict: " .. verdict
+	return out
+end
+
+local function info()
+	local out = {}
+	local name, ver = "Unknown", ""
+	local id = get("identifyexecutor") or get("getexecutorname")
+	if id then pcall(function() local a, b = id() name, ver = tostring(a), tostring(b or "") end) end
+	out[#out + 1] = "Executor: " .. name .. " " .. ver
+	pcall(function() out[#out + 1] = "Roblox client: " .. version() end)
+	pcall(function() out[#out + 1] = "Screen: " .. math.floor(Camera.ViewportSize.X) .. " x " .. math.floor(Camera.ViewportSize.Y) .. (UIS.TouchEnabled and ", touch" or "") .. (UIS.KeyboardEnabled and ", keyboard" or "") end)
+	pcall(function() out[#out + 1] = "Ping: " .. math.floor(LP:GetNetworkPing() * 2000) .. " ms" end)
+	pcall(function() out[#out + 1] = "Memory: " .. math.floor(game:GetService("Stats"):GetTotalMemoryUsageMb()) .. " MB" end)
+	pcall(function()
+		local n, t0 = 0, os.clock()
+		while os.clock() - t0 < 0.5 do RunService.RenderStepped:Wait() n += 1 end
+		out[#out + 1] = "FPS: " .. math.floor(n / (os.clock() - t0) + 0.5)
+	end)
+	out[#out + 1] = "Place: " .. game.PlaceId .. "  Universe: " .. game.GameId
+	return out
+end
+
+-- runs one test with a time limit so a hanging function can't stall the rest
+local function runTest(t)
+	local f = get(t.name)
+	if t.name == "game:HttpGet" then f = true end
+	if f == nil then return "missing" end
+	if not t.fn then return "present" end
+	local done, ok, err = false, false, nil
+	local thread = task.spawn(function()
+		ok, err = pcall(t.fn, f)
+		done = true
+	end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < 6 do task.wait() end
+	if not done then pcall(task.cancel, thread) return "broken", "timed out" end
+	if ok then return "works" end
+	return "broken", tostring(err):gsub("^.-:%d+: ", "")
+end
+
+function XT.Close()
+	XT.run = (XT.run or 0) + 1
+	if XT.win then XT.win:Destroy(); XT.win = nil end
+end
+function XT.Open()
+	XT.Close()
+	local win, W, H = ui.NewWindow("ZenithTester", "Executor Tester", 560, 470, XT.Close)
+	XT.win = win
+	local status = ui.WLabel(win, "Starting...", 10, 44, W - 20, 18, 13, WHITE, FONT_B)
+	local list = New("ScrollingFrame", { Position = UDim2.fromOffset(10, 66), Size = UDim2.fromOffset(W - 20, H - 104), BackgroundColor3 = C_SET, BorderSizePixel = 0, ScrollBarThickness = 5, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, win)
+	New("UICorner", { CornerRadius = UDim.new(0, 6) }, list)
+	New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, list)
+	New("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingTop = UDim.new(0, 6), PaddingRight = UDim.new(0, 8), PaddingBottom = UDim.new(0, 6) }, list)
+	local report, order = {}, 0
+	local function line(text, color, bold)
+		order += 1
+		report[#report + 1] = text
+		New("TextLabel", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = text, TextWrapped = true, Font = bold and FONT_B or FONT, TextSize = bold and 13 or 12, TextColor3 = color or C_LIGHT, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = order }, list)
+	end
+	ui.WBtn(win, "Run Again", 10, H - 32, 100, 24, XT.Open)
+	ui.WBtn(win, "Copy Report", 118, H - 32, 100, 24, function()
+		if type(setclipboard) == "function" then setclipboard(table.concat(report, "\n")) status.Text = "Report copied"
+		else status.Text = "This executor has no setclipboard" end
+	end)
+
+	local run = XT.run
+	task.spawn(function()
+		local function gone() return XT.run ~= run or not list.Parent end
+		status.Text = "Reading executor info..."
+		line("INFORMATION", nil, true)
+		for _, l in ipairs(info()) do if gone() then return end line(l) end
+		line(" ")
+		line("IDENTITY CHECK", nil, true)
+		for _, l in ipairs(identity()) do
+			if gone() then return end
+			local c = l:find("FAKE", 1, true) and Color3.fromRGB(255, 105, 105) or (l:find("HOLDS UP", 1, true) and Color3.fromRGB(110, 210, 130)) or (l:find("Verdict", 1, true) and Color3.fromRGB(255, 190, 80)) or nil
+			line(l, c)
+		end
+		line(" ")
+		local counts = { works = 0, present = 0, broken = 0, missing = 0 }
+		local bad, group, groups = {}, nil, {}
+		line("FUNCTIONS", nil, true)
+		for i, t in ipairs(T) do
+			if gone() then return end
+			status.Text = "Testing " .. t.name .. " (" .. i .. "/" .. #T .. ")"
+			local result, why = runTest(t)
+			counts[result] += 1
+			if t.group ~= group then group = t.group line(group, C_DIM, true) end
+			local color = result == "works" and Color3.fromRGB(110, 210, 130) or result == "present" and C_LIGHT or Color3.fromRGB(255, 105, 105)
+			local word = result == "present" and "exists (not behaviour tested)" or result
+			line("  " .. t.name .. ":  " .. word .. (why and ("  -  " .. why) or ""), color)
+			if result == "missing" or result == "broken" then bad[#bad + 1] = t.name end
+			task.wait()
+		end
+		local tested = counts.works + counts.broken + counts.missing
+		local unc = math.floor((counts.works + counts.present) / #T * 100 + 0.5)
+		local sunc = tested > 0 and math.floor(counts.works / tested * 100 + 0.5) or 0
+		line(" ")
+		line("RESULTS", nil, true)
+		line("UNC coverage (function exists): " .. unc .. "%", WHITE, true)
+		line("Behaviour score (actually works, of those testable): " .. sunc .. "%", WHITE, true)
+		line(("%d work, %d exist only, %d broken, %d missing"):format(counts.works, counts.present, counts.broken, counts.missing))
+		line("Can't use: " .. (#bad > 0 and table.concat(bad, ", ") or "nothing"), #bad > 0 and Color3.fromRGB(255, 160, 100) or nil)
+		line("These are Zenith's own checks modelled on the UNC function names. They are not the official sUNC test, so scores can differ.", C_DIM)
+		status.Text = "Done: " .. unc .. "% present, " .. sunc .. "% working"
+	end)
+end
+end
+
+Module{ Name = "Executor Tester", Category = "Utility", Desc = "Opens a report on your executor: what it is, whether printidentity() is telling the truth, which UNC functions exist and really work, and what it can't run.",
+	Action = function() ui.XT.Open() end }
+
 Module{ Name = "AntiCheat", Category = "Utility", Desc = "Watches the other players in your server and shows a notification when someone moves like they are using speed, fly, fling or teleport exploits. These are estimates, not proof.",
 	Settings = {
 		Mode("Sensitivity", { "Low", "Normal", "High" }, "Normal", "High catches more but may flag legit players. Low only flags obvious cases."),
@@ -7083,7 +8275,8 @@ end
 function ui.PL.Stop()
 	local PL = ui.PL
 	for _, c in ipairs(PL.conns) do pcall(function() c:Disconnect() end) end
-	PL.conns, PL.following, PL.spectating, PL.flinging = {}, nil, nil, false
+	PL.conns, PL.following, PL.spectating = {}, nil, nil
+	PL.abort = true -- a fling in progress cleans up after itself
 	local h = Hum()
 	if h and Camera.CameraSubject ~= h then Camera.CameraSubject = h end
 end
@@ -7105,44 +8298,105 @@ end
 function ui.PL.Copy(text, what)
 	if setclipboard then pcall(setclipboard, text); ui.Notify(what .. " copied", true) else ui.Notify("Your executor can't copy to the clipboard", false) end
 end
+-- watches the target while your character whips around and through their body, then puts you back
 function ui.PL.FlingTo(p)
 	local PL = ui.PL
 	if PL.flinging then return end
-	local tr, r = p.Character and p.Character:FindFirstChild("HumanoidRootPart"), Root()
-	if not tr or not r then ui.Notify("They have no character right now", false) return end
-	PL.flinging = true
-	local home = r.CFrame
+	local char, r, hum = LP.Character, Root(), Hum()
+	local tc = p.Character
+	local tr, th = tc and tc:FindFirstChild("HumanoidRootPart"), tc and tc:FindFirstChildOfClass("Humanoid")
+	if not tr or not th or not r or not hum then ui.Notify("They have no character right now", false) return end
+	if tr.Anchored then ui.Notify(p.DisplayName .. " is anchored and can't be moved", false) return end
+	if th.SeatPart then ui.Notify(p.DisplayName .. " is sitting, so they may not budge", false) end
+	PL.flinging, PL.abort = true, false
+
+	local home, startPos = r.CFrame, tr.Position
+	local prevSubject = Camera.CameraSubject
+	local conns, solid, states, voidY = {}, {}, {}, nil
+	local done, turn, pose = false, 0, nil
 	local t0 = os.clock()
-	local DUR = 0.4
-	local hbConn, rsConn, stConn
-	-- same trick as the passive Fling module: step onto them every frame so the solver keeps seeing an
-	-- overlap even if they're moving, spike the velocity, then zero it again before it ever moves YOU or
-	-- gets drawn. that's what stops the caster (you) from being the one who goes flying.
-	hbConn = Conn(RunService.Heartbeat, function()
-		local t = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+
+	-- nothing may sit you down, trip you or delete you while you're moving like this
+	for _, st in ipairs({ Enum.HumanoidStateType.Seated, Enum.HumanoidStateType.FallingDown, Enum.HumanoidStateType.Ragdoll }) do
+		pcall(function() states[st] = hum:GetStateEnabled(st); hum:SetStateEnabled(st, false) end)
+	end
+	pcall(function() hum.Sit = false end)
+	pcall(function() voidY = workspace.FallenPartsDestroyHeight; workspace.FallenPartsDestroyHeight = 0 / 0 end)
+
+	local function still()
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") then part.AssemblyLinearVelocity = Vector3.zero; part.AssemblyAngularVelocity = Vector3.zero end
+		end
+	end
+	local function finish(flung)
+		if done then return end
+		done = true
+		for _, c in ipairs(conns) do c:Disconnect() end
+		if not flung and not PL.abort and PL.stickyFling ~= p then ui.Notify(p.DisplayName .. " didn't budge. Player collisions may be off here", false) end
+		-- hold yourself still where you started for a moment, so no speed carries over
+		local frames = 0
+		local hold
+		hold = Conn(RunService.Heartbeat, function()
+			frames += 1
+			local rr = Root()
+			if rr and frames <= 20 and LP.Character == char then
+				rr.CFrame = home
+				still()
+				return
+			end
+			hold:Disconnect()
+			for part in pairs(solid) do if part.Parent then part.CanCollide = true end end
+			if hum.Parent then
+				for st, on in pairs(states) do pcall(hum.SetStateEnabled, hum, st, on) end
+				pcall(hum.ChangeState, hum, Enum.HumanoidStateType.GettingUp)
+			end
+			if voidY then pcall(function() workspace.FallenPartsDestroyHeight = voidY end) end
+			local back = prevSubject and prevSubject.Parent and prevSubject or Hum()
+			if LP.Character ~= char then back = Hum() end
+			if back then Camera.CameraSubject = back end
+			PL.flinging = false
+		end)
+	end
+
+	local function place()
 		local rr = Root()
-		if not t or not rr or os.clock() - t0 > DUR then return end
-		-- snap straight onto them, not behind them - Roblox's local forward is -Z, so any +Z offset
-		-- lands you behind their back and clean outside their hitbox, which is why nothing happened before
-		rr.CFrame = CFrame.new(t.Position, t.Position + t.CFrame.LookVector)
-		local dir = rr.Position - t.Position
-		if dir.Magnitude < 0.01 then dir = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5) end
-		rr.AssemblyLinearVelocity = dir.Unit * 15000 + Vector3.new(0, 9000, 0)
-	end)
-	rsConn = Conn(RunService.RenderStepped, function()
-		local rr = Root()
-		if rr and os.clock() - t0 <= DUR then rr.AssemblyLinearVelocity = Vector3.zero end
-	end)
-	stConn = Conn(RunService.Stepped, function()
-		local rr = Root()
-		if rr and os.clock() - t0 <= DUR then rr.AssemblyLinearVelocity = Vector3.zero end
-	end)
-	task.delay(DUR + 0.1, function()
-		hbConn:Disconnect(); rsConn:Disconnect(); stConn:Disconnect()
-		local rr2 = Root()
-		if rr2 and rr2.Parent then rr2.AssemblyLinearVelocity = Vector3.zero; rr2.CFrame = home end
-		PL.flinging = false
-	end)
+		if not rr or not pose then return end
+		local a = turn * 2.4
+		rr.CFrame = pose
+		rr.AssemblyLinearVelocity = Vector3.new(math.cos(a) * 9e4, 9e4, math.sin(a) * 9e4)
+		rr.AssemblyAngularVelocity = Vector3.new(9e4, 9e4, 9e4)
+	end
+
+	-- before physics: your own parts pass through theirs on your screen, so only they get thrown
+	table.insert(conns, Conn(RunService.Stepped, function()
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") and part.CanCollide then solid[part] = true; part.CanCollide = false end
+		end
+		place()
+	end))
+	-- after physics: jump to the next spot around them
+	table.insert(conns, Conn(RunService.Heartbeat, function()
+		if PL.abort or LP.Character ~= char or not Root() then return finish(false) end
+		local t = p.Character == tc and tr.Parent and tr
+		if not t then return finish(true) end
+		local v = t.AssemblyLinearVelocity
+		if v.Magnitude > 300 or (t.Position - startPos).Magnitude > 700 then return finish(true) end
+		if os.clock() - t0 > 3.5 then return finish(false) end
+		turn += 1
+		-- they are further along on their own screen than on yours, so aim ahead by about the lag
+		local lag = 0.1
+		pcall(function() lag = math.clamp(LP:GetNetworkPing() * 2 + 0.05, 0.05, 0.35) end)
+		-- some passes go right through them, others swing a little wide, at different heights
+		local a = turn * 2.4
+		local radius = (turn % 3) * 0.9
+		local offset = Vector3.new(math.cos(a) * radius, math.sin(turn * 1.7) * 1.5, math.sin(a) * radius)
+		local ahead = turn % 2 == 0 and v * lag or v * (lag * 0.4)
+		pose = CFrame.new(t.Position + ahead + offset) * CFrame.Angles(turn * 1.3, turn * 2.1, turn * 0.7)
+		place()
+	end))
+	table.insert(conns, Conn(RunService.RenderStepped, function()
+		if th.Parent then Camera.CameraSubject = th end
+	end))
 end
 -- keeps re-casting FlingTo on the same player every so often until turned off, so you don't have
 -- to keep clicking or re-typing the command - each cast fully finishes (0.4s) before the next one
@@ -7162,23 +8416,33 @@ function ui.PL.ToggleSticky(p, btn)
 		if not p.Parent then PL.stickyFling = nil; return end
 		local now = os.clock()
 		if now < nextAt then return end
-		nextAt = now + 0.6
+		nextAt = now + 1.8
 		ui.PL.FlingTo(p)
 	end))
 	return true
 end
 ui.CmdHooks.fling = function(words)
 	if tonumber(words[1]) then return false end
-	local p = ui.FindPlayer(words[1])
-	if not p or p == LP then ui.Notify("No player matches '" .. tostring(words[1]) .. "'", false) return true end
 	local mode = (words[2] or ""):lower()
-	if mode == "keep" or mode == "stick" or mode == "sticky" then
-		local on = ui.PL.ToggleSticky(p)
-		ui.Notify((on and "Will keep flinging " or "Stopped flinging ") .. p.DisplayName, true)
+	local keep = mode == "keep" or mode == "stick" or mode == "sticky"
+	local list = {}
+	for _, p in ipairs(ui.FindPlayers(words[1])) do if p ~= LP then list[#list + 1] = p end end
+	if #list == 0 then ui.Notify("No player matches '" .. tostring(words[1]) .. "'", false) return true end
+	if keep then
+		local on = ui.PL.ToggleSticky(list[1])
+		ui.Notify((on and "Will keep flinging " or "Stopped flinging ") .. list[1].DisplayName, true)
 		return true
 	end
-	ui.PL.FlingTo(p)
-	ui.Notify("Flinging " .. p.DisplayName, true)
+	ui.Notify("Flinging " .. (#list == 1 and list[1].DisplayName or (#list .. " players")), true)
+	ui.PL.queueRun = (ui.PL.queueRun or 0) + 1
+	local run = ui.PL.queueRun
+	task.spawn(function()
+		for _, p in ipairs(list) do
+			while ui.PL.flinging do task.wait(0.1) end
+			if ui.PL.queueRun ~= run then return end
+			if p.Parent then ui.PL.FlingTo(p); task.wait(0.2) end
+		end
+	end)
 	return true
 end
 function ui.PL.Actions(u)
@@ -8616,6 +9880,8 @@ do
 		for _, g in ipairs(ui.Games) do if g.id == id then return g end end
 	end
 
+	ui.CM.LoadAll()
+
 	-- a session file written right before a teleport (under 2 minutes old) beats the saved config once
 	local cfg = ui.ReadState().session
 	if type(cfg) ~= "table" or type(cfg.modules) ~= "table" then cfg = nil end
@@ -9602,7 +10868,7 @@ function ui.TextRow(m, s, parent, order)
 	local box = New("TextBox", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.new(0.5, 0, 1, -6), BackgroundColor3 = C_HEAD, BorderSizePixel = 0, ClearTextOnFocus = false, Font = FONT, TextSize = 12, TextColor3 = WHITE, PlaceholderText = s.Placeholder or "type here", PlaceholderColor3 = C_DIM, Text = tostring(m.Values[s.Name] or ""), TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true }, row)
 	New("UICorner", { CornerRadius = UDim.new(0, 4) }, box)
 	New("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }, box)
-	box.FocusLost:Connect(function() m.Values[s.Name] = box.Text end)
+	box.FocusLost:Connect(function() m.Values[s.Name] = box.Text; changed(m, s.Name) end)
 	return row
 end
 
@@ -9674,6 +10940,10 @@ end
 local function BuildModuleRow(m, parent, showCat, idx, zref)
 	local holder = New("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = idx or 0 }, parent)
 	New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, holder)
+	if m.Custom and zref ~= ui.WinRes then
+		m._rows = m._rows or {}
+		table.insert(m._rows, holder)
+	end
 
 	local btn = New("TextButton", { Size = UDim2.new(1, 0, 0, ROWH), BackgroundColor3 = C_ROW, BackgroundTransparency = 0.05, BorderSizePixel = 0, AutoButtonColor = false, Text = "", LayoutOrder = 1 }, holder)
 	local nameL = New("TextLabel", { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(0.6, 0, 1, 0), BackgroundTransparency = 1, Text = m.Name, Font = FONT, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left }, btn)
@@ -9788,6 +11058,12 @@ end
 -- panels
 ----------------------------------------------------------------------
 local PanelFrames, PanelContents, PanelOrder = {}, {}, {}
+ui.CountLabels, ui.HubBtns, ui.WinBtns = {}, {}, {}
+function ui.CountLabel(cat, label)
+	if not label then return end
+	ui.CountLabels[cat] = ui.CountLabels[cat] or {}
+	table.insert(ui.CountLabels[cat], label)
+end
 local function Raise(panel)
 	local i = table.find(PanelOrder, panel); if i then table.remove(PanelOrder, i) end
 	table.insert(PanelOrder, panel)
@@ -9800,7 +11076,8 @@ local function CreatePanel(cat, index)
 	New("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, panel)
 	local header = New("TextButton", { Size = UDim2.new(1, 0, 0, HEADER_H), BackgroundColor3 = C_HEAD, BorderSizePixel = 0, AutoButtonColor = false, Text = "", LayoutOrder = 1 }, panel)
 	New("TextLabel", { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -40, 1, -2), BackgroundTransparency = 1, Text = cat, Font = FONT_B, TextSize = 15, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left }, header)
-	New("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 0), Size = UDim2.new(0, 24, 1, -2), BackgroundTransparency = 1, Text = tostring(#ByCat[cat]), Font = FONT, TextSize = 11, TextColor3 = C_DIM, TextXAlignment = Enum.TextXAlignment.Right }, header)
+	New("TextLabel", { Name = "Count", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 0), Size = UDim2.new(0, 24, 1, -2), BackgroundTransparency = 1, Text = tostring(#ByCat[cat]), Font = FONT, TextSize = 11, TextColor3 = C_DIM, TextXAlignment = Enum.TextXAlignment.Right }, header)
+	ui.CountLabel(cat, panel:FindFirstChild("Count", true))
 	local line = New("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0 }, header)
 	ui.StyleLine(line, index * 0.12, header)
 
@@ -9823,6 +11100,7 @@ local function CreatePanel(cat, index)
 	PanelFrames[index], PanelContents[index] = panel, content
 	table.insert(PanelOrder, panel)
 end
+ui.CreatePanel = CreatePanel
 for i, cat in ipairs(Categories) do CreatePanel(cat, i) end
 end
 
@@ -9875,6 +11153,7 @@ function ui.IconAlpha(kind, S, SUB)
 	end
 	return A, N
 end
+setmetatable(ui.IconShapes, { __index = function(t) return rawget(t, "Utility") end })
 function ui.IconContent(kind)
 	if ui.IconImg[kind] then return ui.IconImg[kind] end
 	local A, N = ui.IconAlpha(kind, 3, 3)
@@ -9979,11 +11258,12 @@ do
 		return btn, nameL
 	end
 
-	for i, cat in ipairs(Categories) do
+	local function HubCat(i, cat)
 		local btn, nameL = Row(i, cat)
+		ui.HubBtns[cat] = btn
 		nameL.Position = UDim2.fromOffset(34, 0)
 		local setIcon = ui.Icon(btn, cat, 10, math.floor((ROWH - 16) / 2))
-		New("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 0), Size = UDim2.new(0.3, 0, 1, 0), BackgroundTransparency = 1, Text = tostring(#ByCat[cat]), Font = FONT, TextSize = 11, TextColor3 = C_DIM, TextXAlignment = Enum.TextXAlignment.Right }, btn)
+		ui.CountLabel(cat, New("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 0), Size = UDim2.new(0.3, 0, 1, 0), BackgroundTransparency = 1, Text = tostring(#ByCat[cat]), Font = FONT, TextSize = 11, TextColor3 = C_DIM, TextXAlignment = Enum.TextXAlignment.Right }, btn))
 		local hover = false
 		local function paint()
 			local open = PanelFrames[i].Visible
@@ -10002,6 +11282,8 @@ do
 		btn.MouseButton1Click:Connect(function() SetTab(i, not PanelFrames[i].Visible) end)
 		ui.AddHover(btn, function() return ui.HoverText(cat, CatDesc[cat]) end, panel, function(on) hover = on; paint() end)
 	end
+	ui.HubCat = HubCat
+	for i, cat in ipairs(Categories) do HubCat(i, cat) end
 
 	local function ActionRow(order, text, desc, fn)
 		local btn, nameL = Row(order, text)
@@ -10012,9 +11294,8 @@ do
 			nameL.TextColor3 = on and WHITE or C_DIM
 		end)
 	end
-	local n = #Categories
-	ActionRow(n + 1, "Open All", "Opens every tab.", function() for i = 1, n do SetTab(i, true) end end)
-	ActionRow(n + 2, "Close All", "Closes every tab and leaves only the Hub.", function() for i = 1, n do SetTab(i, false) end end)
+	ActionRow(1000, "Open All", "Opens every tab.", function() for i, c in ipairs(Categories) do if #ByCat[c] > 0 then SetTab(i, true) end end end)
+	ActionRow(1001, "Close All", "Closes every tab and leaves only the Hub.", function() for i = 1, #Categories do SetTab(i, false) end end)
 
 	header.InputBegan:Connect(function(i)
 		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
@@ -10054,6 +11335,108 @@ function ui.ResetPanels()
 end
 ui.ResetPanels()
 HubRefresh()
+
+----------------------------------------------------------------------
+-- adding and removing custom modules while Zenith is running
+----------------------------------------------------------------------
+do
+local CM = ui.CM
+function CM.RefreshCats()
+	for i, cat in ipairs(Categories) do
+		local n = #ByCat[cat]
+		for _, l in ipairs(ui.CountLabels[cat] or {}) do l.Text = tostring(n) end
+		if ui.HubBtns[cat] then ui.HubBtns[cat].Visible = n > 0 end
+		if ui.WinBtns[cat] then ui.WinBtns[cat].Visible = n > 0 end
+		if n == 0 and PanelFrames[i] then PanelFrames[i].Visible = false end
+	end
+	HubRefresh()
+	if ui.Win and ui.Win.Visible then
+		local i = ui.WinCat or 1
+		if #ByCat[Categories[i] or ""] == 0 then i = 1 end
+		ui.WinSelect(i)
+	end
+	ui.RebuildList()
+	Repaint()
+end
+
+local function attach(def)
+	local i = table.find(Categories, def.Category)
+	if not PanelFrames[i] then
+		ui.CreatePanel(def.Category, i) -- builds rows for everything already in the category
+		local p = PanelFrames[i]
+		p.Position = HubPanel.Position + UDim2.fromOffset(PANEL_W + GAP, 40)
+		ui.HubCat(i, def.Category)
+		if ui.AddWinCat then ui.AddWinCat(i, def.Category) end
+	elseif not def._rows or #def._rows == 0 then
+		BuildModuleRow(def, PanelContents[i], false, table.find(ByCat[def.Category], def), PanelFrames[i])
+	end
+end
+
+-- takes one file's modules out. the file itself stays unless delete is true
+function CM.Unload(fileName, delete)
+	local entry = CM.files[fileName]
+	if entry then
+		for _, def in ipairs(entry.defs) do
+			SetEnabled(def, false, true)
+			ClosePicker()
+			for _, row in ipairs(def._rows or {}) do row:Destroy() end
+			def._rows = {}
+			local i = table.find(Modules, def); if i then table.remove(Modules, i) end
+			local list = ByCat[def.Category]
+			local j = table.find(list, def); if j then table.remove(list, j) end
+		end
+		CM.files[fileName] = nil
+	end
+	if delete and type(delfile) == "function" then pcall(delfile, CM.Path(fileName)) end
+	CM.RefreshCats()
+end
+
+-- installs or updates. nothing is changed unless the new code is good. returns ok, message
+function CM.Install(src, fileName)
+	local pending, err = CM.Compile(src, fileName or "module")
+	if not pending then return false, err end
+	fileName = fileName or (pending[1].Name:gsub("[^%w _%-]", ""):sub(1, 40))
+	if fileName == "" then fileName = "module" end
+	err = CM.Check(pending, fileName)
+	if err then return false, err end
+
+	local was = {}
+	for _, d in ipairs(CM.files[fileName] and CM.files[fileName].defs or {}) do
+		was[d.Name] = { on = d.Enabled, values = d.Values, bind = d.Bind }
+	end
+	CM.Unload(fileName)
+	local ok, defs = pcall(CM.Register, pending, fileName)
+	if not ok then return false, tostring(defs) end
+	for _, def in ipairs(defs) do
+		local old = was[def.Name]
+		if old then
+			for _, s in ipairs(def.Settings) do
+				local v = old.values[s.Name]
+				if s.Name and v ~= nil and typeof(v) == typeof(def.Values[s.Name]) then def.Values[s.Name] = v end
+			end
+			def.Bind = old.bind or def.Bind
+		end
+		local good, e = pcall(attach, def)
+		if not good then warn("[Zenith] " .. tostring(e)) end
+		if old and old.on then SetEnabled(def, true, true) end
+	end
+	ui.ApplyScale()
+	CM.RefreshCats()
+
+	local saved = false
+	if ui.CanFS then
+		saved = pcall(function()
+			ui.EnsureDir()
+			if type(isfolder) == "function" and not isfolder(CM.Dir) then makefolder(CM.Dir) end
+			writefile(CM.Path(fileName), src)
+		end)
+	end
+	local names = {}
+	for _, d in ipairs(defs) do names[#names + 1] = d.Name .. " (" .. d.Category .. ")" end
+	return true, "Installed " .. table.concat(names, ", ") .. (saved and "" or " - this executor couldn't save it, so it lasts until you leave"), fileName
+end
+end
+
 
 function ui.BuildConfig()
 	local cfg = { version = VERSION, modules = {}, panels = {} }
@@ -10350,7 +11733,7 @@ function ui.BuildWindow()
 	ui.WinHolder = New("Frame", { Position = UDim2.fromOffset(10, 10), Size = UDim2.new(1, -26, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, ui.WinBody)
 	New("UIPadding", { PaddingBottom = UDim.new(0, 10) }, ui.WinHolder)
 	ui.WinCounts = {}
-	for i, cat in ipairs(Categories) do
+	local function addCat(i, cat)
 		local b = New("TextButton", { Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = Color3.fromRGB(26, 26, 36), BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false, Text = "", LayoutOrder = i }, side)
 		New("UICorner", { CornerRadius = UDim.new(0, 7) }, b)
 		local mark = New("Frame", { Position = UDim2.fromOffset(0, 8), Size = UDim2.new(0, 3, 1, -16), BorderSizePixel = 0 }, b)
@@ -10359,6 +11742,8 @@ function ui.BuildWindow()
 		local l = New("TextLabel", { Position = UDim2.fromOffset(38, 0), Size = UDim2.new(1, -68, 1, 0), BackgroundTransparency = 1, Text = cat, Font = FONT_B, TextSize = 14, TextColor3 = C_LIGHT, TextXAlignment = Enum.TextXAlignment.Left }, b)
 		local cnt = New("TextLabel", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(26, 16), BackgroundColor3 = Color3.fromRGB(12, 12, 18), BorderSizePixel = 0, Text = tostring(#ByCat[cat]), Font = FONT, TextSize = 11, TextColor3 = C_DIM }, b)
 		New("UICorner", { CornerRadius = UDim.new(1, 0) }, cnt)
+		ui.CountLabel(cat, cnt)
+		ui.WinBtns[cat] = b
 		local hov = false
 		b.MouseEnter:Connect(function() hov = true; Repaint() end)
 		b.MouseLeave:Connect(function() hov = false; Repaint() end)
@@ -10373,6 +11758,8 @@ function ui.BuildWindow()
 		end)
 		b.MouseButton1Click:Connect(function() ClosePicker(); ui.WinSelect(i) end)
 	end
+	ui.AddWinCat = addCat
+	for i, cat in ipairs(Categories) do addCat(i, cat) end
 	ui.Win = win
 end
 function ui.ApplyScale()
